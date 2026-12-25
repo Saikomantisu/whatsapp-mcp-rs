@@ -99,7 +99,7 @@ struct ReadMessages {
     #[serde(default = "thirty")]
     #[schemars(range(min = 1, max = 500))]
     limit: i64,
-    /// Only messages before this local time, e.g. "2026-12-24 18:00:00"
+    /// Only messages before this one: the id of a message, or a local time, e.g. "2026-12-24 18:00:00"
     before: Option<String>,
 }
 
@@ -209,11 +209,16 @@ impl Server {
     async fn read_messages(&self, Parameters(args): Parameters<ReadMessages>) -> Reply {
         filled("chat", &args.chat)?;
         let limit = within(args.limit, 500)?;
-        let read = |text: &String| local_time(text).context("Could not read the \"before\" time.");
-        let before = args.before.as_ref().map(read).transpose()?;
         let warning = self.0.fresh().await?;
         let jid = self.0.resolve(&args.chat, false).await?;
         let store = self.0.store();
+        let before = args.before.as_deref().map(|text| {
+            let place = store.place(&jid, text)?.or_else(|| Some((local_time(text)?, 0)));
+            place.with_context(|| {
+                format!("{text:?} is not the id of a message in this chat, and not a time such as 2026-12-24 18:00:00.")
+            })
+        });
+        let before = before.transpose()?;
         let messages = store.messages(&Search { chat: Some(&jid), before, limit, query: None })?;
         reply(&Messages { warning, chat: Some(store.name(&jid)?), jid: Some(jid.to_string()), messages })
     }
@@ -357,9 +362,10 @@ mod tests {
         })
     }
 
-    /// Byte for byte the replies of version 1: values, order of the fields, and indentation. Some things were changed in
-    /// the recording on purpose: chosen names are marked with `~`, the list of candidates has them last, a search in
-    /// one chat names that chat, and the last reply keeps the quote that the fake connection of version 1 lost.
+    /// Byte for byte the replies of version 1: values, order of the fields, and indentation. Some things were changed
+    /// in the recording on purpose: chosen names are marked with `~`, the list of candidates has them last, a search in
+    /// one chat names that chat, `before` can be the id of a message, and the last reply keeps the quote that the fake
+    /// connection of version 1 lost.
     #[tokio::test]
     async fn replies_are_the_same_as_in_version_1() {
         let client = connect(recorded_store(), ONLINE).await;
@@ -457,6 +463,26 @@ mod tests {
         );
         assert_eq!(BASE64_STANDARD.decode(reply["content"][1]["data"].as_str().unwrap()).unwrap(), on_disk);
         assert!(client.error("list_chats", json!({})).await.contains("not linked yet"));
+    }
+
+    #[tokio::test]
+    async fn reading_back_page_by_page_reaches_every_message() {
+        let client = connect(recorded_store(), ONLINE).await;
+        for (id, ts) in [("1", 10), ("2", 20), ("3", 20), ("4", 20), ("5", 20), ("6", 30)] {
+            arrive(&client.wa.store(), id, (BOSS, BOSS), ts, &text(id));
+        }
+        let (mut args, mut pages) = (json!({"chat": BOSS, "limit": 2}), Vec::new());
+        loop {
+            let reply = client.call("read_messages", &args).await;
+            let page: Value = from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+            let ids: Vec<_> = page["messages"].as_array().unwrap().iter().map(|one| one["id"].clone()).collect();
+            let Some(oldest) = ids.first() else { break };
+            args["before"] = oldest.clone();
+            pages.push(ids);
+        }
+        assert_eq!(json!(pages), json!([["6", "D"], ["4", "5"], ["2", "3"], ["1"]]));
+        args["before"] = json!("A"); // of another chat
+        assert!(client.error("read_messages", args).await.contains("not the id of a message in this chat"));
     }
 
     #[tokio::test]

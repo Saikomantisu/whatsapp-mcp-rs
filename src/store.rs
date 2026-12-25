@@ -71,7 +71,8 @@ pub struct Original {
 pub struct Search<'a> {
     pub chat: Option<&'a Jid>,
     pub query: Option<&'a str>,
-    pub before: Option<i64>,
+    /// See `Store::place`.
+    pub before: Option<(i64, i64)>,
     pub limit: u32,
 }
 
@@ -544,6 +545,13 @@ impl Store {
         Ok(last.map(|last| format!("{}: {}", last.from, clip(&last.text, 120))))
     }
 
+    /// Where a message stands among the others: its time, and its row to tell it from those of the same second. Rows
+    /// count from 1, so 0 stands before all of them.
+    pub fn place(&self, chat: &Jid, id: &str) -> Result<Option<(i64, i64)>> {
+        let sql = "SELECT ts, rowid FROM messages WHERE chat = ? AND id = ?";
+        Ok(self.all(sql, params![self.canon(chat)?, id], |row| Ok((row.get(0)?, row.get(1)?)))?.pop())
+    }
+
     /// The newest messages that match, oldest first.
     pub fn messages(&self, search: &Search<'_>) -> Result<Vec<MessageRow>> {
         let (mut filter, mut args) = (String::from("1"), Vec::<Value>::new());
@@ -551,9 +559,9 @@ impl Store {
             filter += " AND chat = ?";
             args.push(self.canon(chat)?.to_string().into());
         }
-        if let Some(before) = search.before {
-            filter += " AND ts < ?";
-            args.push(before.into());
+        if let Some((ts, row)) = search.before {
+            filter += " AND (ts, rowid) < (?, ?)";
+            args.extend([ts.into(), row.into()]);
         }
         // shortcut: this reads the whole table, switch to an FTS5 index if search gets slow (roughly 1M+ messages)
         if let Some(query) = search.query {

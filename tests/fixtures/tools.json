@@ -79,7 +79,7 @@
       "maximum": 500
      },
      "before": {
-      "description": "Only messages before this local time, e.g. \"2026-12-24 18:00:00\"",
+      "description": "Only messages before this one: the id of a message, or a local time, e.g. \"2026-12-24 18:00:00\"",
       "type": "string"
      }
     },
@@ -264,7 +264,7 @@
     "content": [
      {
       "type": "text",
-      "text": "Could not read the \"before\" time."
+      "text": "\"nope\" is not the id of a message in this chat, and not a time such as 2026-12-24 18:00:00."
      }
     ],
     "isError": true
