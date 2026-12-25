@@ -175,6 +175,24 @@ message ContextInfo {
 
 message MessageContextInfo {
   optional bytes messageSecret = 3;
+  optional MessageAssociation messageAssociation = 10;
+}
+
+message MessageAssociation {
+  optional AssociationType associationType = 1;
+  optional MessageKey parentMessageKey = 2;
+  // Only those that the phone shows as one message with their parent: better copies, and the clip of a motion photo.
+  enum AssociationType {
+    HD_VIDEO_DUAL_UPLOAD = 5;
+    HD_IMAGE_DUAL_UPLOAD = 10;
+    MOTION_PHOTO = 12;
+    HEVC_VIDEO_DUAL_UPLOAD = 19;
+    AV1_VIDEO_DUAL_UPLOAD = 21;
+    STREAMED_HD_VIDEO_DUAL_UPLOAD = 22;
+    ORIGINAL_VIDEO_DUAL_UPLOAD = 23;
+    ORIGINAL_IMAGE_DUAL_UPLOAD = 24;
+    STREAMED_HEVC_VIDEO_DUAL_UPLOAD = 25;
+  }
 }
 
 message Message {
@@ -208,7 +226,13 @@ message Message {
   optional Ignored pinInChatMessage = 63;
   optional PollCreationMessage pollCreationMessageV3 = 64;
   optional VideoMessage ptvMessage = 66;
+  optional FutureProofMessage lottieStickerMessage = 74;
   optional SecretEncryptedMessage secretEncryptedMessage = 82;
+  optional Ignored albumMessage = 83;
+  optional FutureProofMessage associatedChildMessage = 91;
+  optional PollCreationMessage pollCreationMessageV5 = 111;
+  optional FutureProofMessage spoilerMessage = 118;
+  optional PollCreationMessage pollCreationMessageV6 = 119;
 
   // Known to exist, contents not needed.
   message Ignored {}

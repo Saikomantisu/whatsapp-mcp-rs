@@ -160,6 +160,7 @@ pub fn unpad(plaintext: &[u8]) -> Result<proto::Message> {
     if let Some(outer) = message.message_context_info {
         let context = inner.message_context_info.get_or_insert_with(Default::default);
         context.message_secret = context.message_secret.take().or(outer.message_secret);
+        context.message_association = context.message_association.take().or(outer.message_association);
     }
     Ok(inner)
 }

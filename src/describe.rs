@@ -7,7 +7,7 @@ pub struct Described {
     pub reply_to: Option<String>,
 }
 
-/// The message itself, without the wrappers for disappearing, view-once and edited messages.
+/// The message itself, without the wrappers for disappearing, view-once, edited and similar messages.
 pub fn content(message: &Message) -> &Message {
     let mut message = message;
     while let Some(inner) = [
@@ -17,6 +17,9 @@ pub fn content(message: &Message) -> &Message {
         &message.view_once_message_v2,
         &message.view_once_message_v2_extension,
         &message.edited_message,
+        &message.lottie_sticker_message,
+        &message.associated_child_message,
+        &message.spoiler_message,
     ]
     .into_iter()
     .flatten()
@@ -52,6 +55,7 @@ fn take_context(content: &mut Message) -> Option<ContextInfo> {
         extended_text_message image_message video_message ptv_message audio_message document_message sticker_message
         contact_message contacts_array_message location_message live_location_message
         poll_creation_message poll_creation_message_v2 poll_creation_message_v3
+            poll_creation_message_v5 poll_creation_message_v6
     );
     found.into_iter().flatten().next()
 }
@@ -84,7 +88,13 @@ fn media(content: &Message) -> Option<(&'static str, String)> {
 }
 
 fn other(content: &Message) -> Option<(&'static str, String)> {
-    let poll = [&content.poll_creation_message, &content.poll_creation_message_v2, &content.poll_creation_message_v3];
+    let poll = [
+        &content.poll_creation_message,
+        &content.poll_creation_message_v2,
+        &content.poll_creation_message_v3,
+        &content.poll_creation_message_v5,
+        &content.poll_creation_message_v6,
+    ];
     if let Some(body) = &content.contact_message {
         Some(("contact", format!("[contact] {}", body.display_name())))
     } else if content.contacts_array_message.is_some() {

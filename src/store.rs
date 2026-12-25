@@ -10,6 +10,7 @@ use crate::{
             message::{
                 ProtocolMessage, ReactionMessage, protocol_message::Type, secret_encrypted_message::SecretEncType,
             },
+            message_association::AssociationType,
         },
     },
 };
@@ -281,6 +282,9 @@ impl Store {
     fn insert(&self, chat: &Jid, sender: &Jid, incoming: &Incoming<'_>) -> Result<bool> {
         let &Incoming { from_me, id, message, .. } = incoming;
         let Some(info) = describe(message).filter(|_| !id.is_empty()) else { return Ok(false) };
+        if self.repeats(chat, sender, message)? {
+            return Ok(false);
+        }
         let ts = i64::try_from(incoming.ts).unwrap_or(0);
         if !from_me && incoming.push_name.is_some() {
             self.save_contact(sender, None, incoming.push_name)?;
@@ -306,6 +310,18 @@ impl Store {
             )?;
         }
         Ok(new)
+    }
+
+    /// True for the second copy of an HD photo and the like, when the message it belongs to is there.
+    fn repeats(&self, chat: &Jid, sender: &Jid, message: &Message) -> Result<bool> {
+        let context = message.message_context_info.as_ref();
+        let Some(association) = context.and_then(|context| context.message_association.as_ref()) else {
+            return Ok(false);
+        };
+        let known = association.association_type.is_some_and(|kind| AssociationType::try_from(kind).is_ok());
+        let parent = association.parent_message_key.as_ref().and_then(|key| key.id.as_deref());
+        let sql = "SELECT 1 FROM messages WHERE chat = ? AND id = ? AND sender = ? AND kind <> 'unsupported'";
+        Ok(known && self.one::<i64>(sql, params![chat, parent, sender])?.is_some())
     }
 
     /// The edit inside an encrypted one, if there is one and it can be read.
@@ -717,10 +733,13 @@ pub mod tests {
         assert_eq!(unread(&store, PN), 1);
     }
 
-    /// The messages of `edits` in `tests/fixtures/messages.json` were made with Baileys.
-    fn sealed(name: &str) -> Message {
+    /// The messages in `tests/fixtures/messages.json` were made with Baileys.
+    fn recorded(section: &str, name: &str) -> Message {
         let recorded: serde_json::Value = from_str(include_str!("../tests/fixtures/messages.json")).unwrap();
-        Message::decode(&*unhex(&recorded["edits"][name])).unwrap()
+        Message::decode(&*unhex(&recorded[section][name])).unwrap()
+    }
+    fn sealed(name: &str) -> Message {
+        recorded("edits", name)
     }
 
     #[test]
@@ -890,6 +909,40 @@ pub mod tests {
         let media: Vec<_> = got.iter().map(|m| m.media.as_deref()).collect();
         assert_eq!(media, [None, Some("audio"), Some("document"), None, None, Some("image"), None]);
         assert_eq!(store.count_messages().unwrap(), 8);
+    }
+
+    #[test]
+    fn reads_the_kinds_that_newer_phones_send() {
+        let store = seeded();
+        for name in ["animatedSticker", "spoiler", "pollV5", "pollV6", "album", "albumPhoto"] {
+            arrive(&store, name, (GROUP, PN), 1001, &recorded("kinds", name));
+        }
+        let poll = "[poll] Lunch?: Pizza";
+        assert_eq!(texts(&store, GROUP), ["[sticker]", "[image] hi", poll, poll, "[image] hi"]);
+        assert_eq!(read(&store, GROUP)[2].reply_to.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn an_hd_photo_is_one_message() {
+        let extras = ["hdPhoto", "hdVideo", "motionClip"];
+        let store = seeded();
+        arrive(&store, "P", (PN, PN), 1001, &recorded("kinds", "photo"));
+        for name in extras.into_iter().chain(["unknownPart"]) {
+            arrive(&store, name, (PN, PN), 1002, &recorded("kinds", name));
+        }
+        // Only what is known to repeat its message is left out.
+        assert_eq!(texts(&store, PN), ["lunch at 100%?", "[image] hi", "[image] hi"]);
+        assert_eq!(unread(&store, PN), 3);
+        // Without the first copy the second one is all there is. The other person's message is not the first copy.
+        let nothing = Message::default();
+        for (id, sender, message) in [("Q", PN, &nothing), ("P", PN, &nothing), ("P", "me", &text("x"))] {
+            let store = seeded();
+            arrive(&store, id, (PN, sender), 1001, message);
+            for name in extras {
+                arrive(&store, name, (PN, PN), 1002, &recorded("kinds", name));
+            }
+            assert_eq!(texts(&store, PN)[2..], ["[image] hi", "[video] hi", "[video] hi"]);
+        }
     }
 
     #[test]
