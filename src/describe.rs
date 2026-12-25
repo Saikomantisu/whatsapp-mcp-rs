@@ -32,9 +32,9 @@ pub fn content(message: &Message) -> &Message {
 
 /// None for protocol noise.
 pub fn describe(message: &Message) -> Option<Described> {
-    let mut content = content(message).clone();
-    let reply_to = take_context(&mut content).and_then(|context| context.stanza_id);
-    let (kind, text) = text(&content).or_else(|| media(&content)).or_else(|| other(&content))?;
+    let content = content(message);
+    let reply_to = context(message).and_then(|context| context.stanza_id);
+    let (kind, text) = text(content).or_else(|| media(content)).or_else(|| other(content))?;
     Some(Described { kind, text, reply_to })
 }
 
@@ -43,6 +43,11 @@ pub fn quotable(message: &Message) -> Message {
     let mut content = content(message).clone();
     take_context(&mut content);
     Message { message_context_info: None, sender_key_distribution_message: None, ..content }
+}
+
+/// What a message says about its chat and the message it answers.
+pub fn context(message: &Message) -> Option<ContextInfo> {
+    take_context(&mut content(message).clone())
 }
 
 fn take_context(content: &mut Message) -> Option<ContextInfo> {

@@ -250,10 +250,7 @@ impl WhatsApp {
         if jid.is_group() {
             bail!("{} is a group. Sending to groups does not work yet, only to one person.", self.store().name(&jid)?);
         }
-        let message = match reply_to {
-            None => Message { conversation: Some(text.into()), ..Message::default() },
-            Some(id) => self.reply(&jid, text, id)?,
-        };
+        let message = self.compose(&jid, text, reply_to)?;
         let (id, unconfirmed) = match self.link.send(jid.clone(), message.clone()).await {
             Ok(id) => (id, None),
             // It may have arrived, so the chat has to show it.
@@ -274,17 +271,26 @@ impl WhatsApp {
         unconfirmed.map_or(Ok(Sent { jid, id }), |error| Err(anyhow!(error)))
     }
 
-    fn reply(&self, chat: &Jid, text: &str, to: &str) -> Result<Message> {
+    fn compose(&self, chat: &Jid, text: &str, reply_to: Option<&str>) -> Result<Message> {
         let store = self.store();
-        let original = store.original(to, chat)?;
-        // The author is named the way the chat itself is addressed.
-        let phone = if chat.is_lid() { None } else { store.phone_jid(&original.sender)? };
-        let context = ContextInfo {
-            stanza_id: Some(to.into()),
-            participant: Some(phone.unwrap_or(original.sender).to_string()),
-            quoted_message: Some(quotable(&original.message).into()),
+        let timer = store.timer(chat)?;
+        if reply_to.is_none() && timer.is_none() {
+            return Ok(Message { conversation: Some(text.into()), ..Message::default() });
+        }
+        // Each message says itself when it disappears.
+        let mut context = ContextInfo {
+            expiration: timer.map(|(seconds, _)| seconds),
+            ephemeral_setting_timestamp: timer.map(|(_, since)| since).filter(|since| *since > 0),
             ..ContextInfo::default()
         };
+        if let Some(id) = reply_to {
+            let original = store.original(id, chat)?;
+            // The author is named the way the chat itself is addressed.
+            let phone = if chat.is_lid() { None } else { store.phone_jid(&original.sender)? };
+            context.stanza_id = Some(id.into());
+            context.participant = Some(phone.unwrap_or(original.sender).to_string());
+            context.quoted_message = Some(quotable(&original.message).into());
+        }
         let body = ExtendedTextMessage { text: Some(text.into()), context_info: Some(context.into()) };
         Ok(Message { extended_text_message: Some(body.into()), ..Message::default() })
     }
@@ -295,7 +301,7 @@ pub mod tests {
     use super::*;
     use crate::{
         protocol::client::State,
-        store::tests::{BOSS, GROUP, LID, PN, arrive, jid, name_group, reply, seeded, text},
+        store::tests::{BOSS, GROUP, LID, PN, arrive, jid, name_group, recorded, reply, seeded, text},
     };
     use anyhow::Error;
     use futures_util::future::{BoxFuture, FutureExt};
@@ -403,6 +409,25 @@ pub mod tests {
 
         assert_eq!(wa.send(BOSS, "by jid", None).await.unwrap().jid, jid(BOSS));
         assert_eq!(*link.sent.lock().unwrap(), [(jid(BOSS), text("by jid"))]);
+    }
+
+    #[tokio::test]
+    async fn what_is_sent_disappears_like_the_rest_of_the_chat() {
+        let (_dir, wa, link, inbox) = app(seeded(), ONLINE);
+        let sent = || link.sent.lock().unwrap().pop().unwrap().1;
+        inbox.message(&envelope("B", PN, "P"), &recorded("timers", "week")).unwrap();
+        wa.send("Priya", "hi", None).await.unwrap();
+        assert_eq!(sent(), recorded("timers", "week"));
+        wa.send("Priya", "yes", Some("B")).await.unwrap();
+        let context = *sent().extended_text_message.unwrap().context_info.unwrap();
+        assert_eq!((context.expiration, context.ephemeral_setting_timestamp), (Some(604_800), Some(900)));
+        assert_eq!(context.stanza_id.as_deref(), Some("B"));
+
+        wa.send(BOSS, "hi", None).await.unwrap();
+        assert_eq!(sent(), text("hi"), "another chat");
+        inbox.message(&envelope("C", PN, "P"), &recorded("timers", "setToOff")).unwrap();
+        wa.send("Priya", "hi", None).await.unwrap();
+        assert_eq!(sent(), text("hi"), "the timer was turned off");
     }
 
     #[tokio::test]

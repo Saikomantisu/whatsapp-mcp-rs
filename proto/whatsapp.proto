@@ -171,6 +171,7 @@ message ContextInfo {
   optional string remoteJid = 4;
   repeated string mentionedJid = 15;
   optional uint32 expiration = 25;
+  optional int64 ephemeralSettingTimestamp = 26;
 }
 
 message MessageContextInfo {
@@ -315,9 +316,13 @@ message Message {
   message ProtocolMessage {
     optional MessageKey key = 1;
     optional Type type = 2;
+    optional uint32 ephemeralExpiration = 4;
+    optional int64 ephemeralSettingTimestamp = 5;
     optional Message editedMessage = 14;
     enum Type {
       REVOKE = 0;
+      EPHEMERAL_SETTING = 3;
+      EPHEMERAL_SYNC_RESPONSE = 4;
       HISTORY_SYNC_NOTIFICATION = 5;
       MESSAGE_EDIT = 14;
     }

@@ -1,6 +1,6 @@
 //! Chats and messages in SQLite.
 use crate::{
-    describe::{content, describe},
+    describe::{content, context, describe},
     protocol::{
         jid::Jid,
         keys::SETTINGS,
@@ -26,7 +26,8 @@ use rusqlite::{
 use serde::Serialize;
 use std::{collections::HashSet, ops::Not, path::Path};
 
-// The same tables as version 1, so that an existing messages.db keeps working.
+// The same tables as version 1, so that an existing messages.db keeps working. Only `timers` is new: how long messages
+// stay in a chat, and since when that is so.
 const SCHEMA: &str = "
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
   CREATE TABLE IF NOT EXISTS lids (lid TEXT PRIMARY KEY, pn TEXT UNIQUE);
@@ -37,6 +38,7 @@ const SCHEMA: &str = "
     reply_to TEXT, edited INTEGER DEFAULT 0, raw BLOB, PRIMARY KEY (chat, id));
   CREATE INDEX IF NOT EXISTS messages_ts ON messages (chat, ts);
   CREATE TABLE IF NOT EXISTS reactions (chat TEXT, id TEXT, sender TEXT, emoji TEXT, PRIMARY KEY (chat, id, sender));
+  CREATE TABLE IF NOT EXISTS timers (chat TEXT PRIMARY KEY, seconds INTEGER, since INTEGER);
 ";
 
 /// A message to store.
@@ -185,7 +187,7 @@ impl Store {
             // Someone who got a new number keeps their LID, and is still the same account.
             let same_lid = self.me()?.is_some_and(|me| me.is_lid() && lid.is_some_and(|lid| lid.bare() == me));
             if self.my_number()?.is_some_and(|old| old != phone) && !same_lid {
-                for table in ["lids", "contacts", "chats", "messages", "reactions"] {
+                for table in ["lids", "contacts", "chats", "messages", "reactions", "timers"] {
                     self.run(&format!("DELETE FROM {table}"), [])?;
                 }
             }
@@ -237,6 +239,12 @@ impl Store {
                 both,
             )?;
             self.run("DELETE FROM contacts WHERE jid = ?", [&phone])?;
+            self.run(
+                "INSERT INTO timers SELECT ?1, seconds, since FROM timers WHERE chat = ?2 ON CONFLICT (chat) DO UPDATE SET
+                seconds = excluded.seconds, since = excluded.since WHERE excluded.since > since",
+                both,
+            )?;
+            self.run("DELETE FROM timers WHERE chat = ?", [&phone])?;
             Ok(())
         })
     }
@@ -267,6 +275,7 @@ impl Store {
         let sender = me.map_or_else(|| self.canon(incoming.sender), Ok)?;
         let content = content(incoming.message);
         self.tx(|| {
+            self.keep_timer(&chat, incoming)?;
             let opened = self.open_edit(&chat, &sender, content)?;
             let changed = if let Some(change) = opened.as_ref().or(content.protocol_message.as_deref()) {
                 self.change(&chat, &sender, incoming, change)?
@@ -284,6 +293,35 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    /// Every message in a disappearing chat carries the timer and the time it was set. The newest counts.
+    fn keep_timer(&self, chat: &Jid, incoming: &Incoming<'_>) -> Result<()> {
+        let ts = i64::try_from(incoming.ts).unwrap_or(0);
+        let (seconds, since) = if let Some(change) = &content(incoming.message).protocol_message {
+            // Compared as a number, see `change`.
+            if ![Type::EphemeralSetting, Type::EphemeralSyncResponse].iter().any(|&t| change.r#type == Some(t as i32)) {
+                return Ok(());
+            }
+            (change.ephemeral_expiration(), change.ephemeral_setting_timestamp.unwrap_or(ts))
+        } else {
+            let Some(context) = context(incoming.message) else { return Ok(()) };
+            (context.expiration(), context.ephemeral_setting_timestamp())
+        };
+        if seconds > 0 || since > 0 {
+            self.run(
+                "INSERT INTO timers VALUES (?, ?, ?) ON CONFLICT (chat) DO UPDATE SET
+                seconds = excluded.seconds, since = excluded.since WHERE excluded.since >= since",
+                params![chat, seconds, since.clamp(0, ts)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// How many seconds messages stay in a chat, and since when that is so (0 if unknown). None if they stay for good.
+    pub fn timer(&self, chat: &Jid) -> Result<Option<(u32, i64)>> {
+        let sql = "SELECT seconds, since FROM timers WHERE chat = ? AND seconds > 0";
+        Ok(self.all(sql, [self.canon(chat)?], |row| Ok((row.get(0)?, row.get(1)?)))?.pop())
     }
 
     fn insert(&self, chat: &Jid, sender: &Jid, incoming: &Incoming<'_>) -> Result<bool> {
@@ -651,7 +689,12 @@ pub mod tests {
         Some(MessageKey { id: Some(id.into()), ..MessageKey::default() })
     }
     fn protocol(id: &str, kind: Option<i32>, edited: Option<Message>) -> Message {
-        let change = ProtocolMessage { key: key(id), r#type: kind, edited_message: edited.map(Box::new) };
+        let change = ProtocolMessage {
+            key: key(id),
+            r#type: kind,
+            edited_message: edited.map(Box::new),
+            ..ProtocolMessage::default()
+        };
         Message { protocol_message: Some(change.into()), ..Message::default() }
     }
     pub fn delete(id: &str) -> Message {
@@ -740,7 +783,7 @@ pub mod tests {
     }
 
     /// The messages in `tests/fixtures/messages.json` were made with Baileys.
-    fn recorded(section: &str, name: &str) -> Message {
+    pub fn recorded(section: &str, name: &str) -> Message {
         let recorded: serde_json::Value = from_str(include_str!("../tests/fixtures/messages.json")).unwrap();
         Message::decode(&*unhex(&recorded[section][name])).unwrap()
     }
@@ -949,6 +992,52 @@ pub mod tests {
             }
             assert_eq!(texts(&store, PN)[2..], ["[image] hi", "[video] hi", "[video] hi"]);
         }
+    }
+
+    /// The timer of a chat after one more message from `tests/fixtures/messages.json`.
+    fn timer_after(store: &Store, chat: &str, ts: u64, name: &str) -> Option<(u32, i64)> {
+        arrive(store, &format!("T{ts}"), (chat, chat), ts, &recorded("timers", name));
+        store.timer(&jid(chat)).unwrap()
+    }
+    const DAY: u32 = 86_400;
+    const WEEK: u32 = 604_800;
+
+    #[test]
+    fn the_newest_timer_of_a_chat_counts() {
+        let store = seeded();
+        for (ts, name, expected) in [
+            (1001, "dayWithoutTime", Some((DAY, 0))),
+            (1002, "week", Some((WEEK, 900))),
+            (1003, "dayWithoutTime", Some((WEEK, 900))), // from another program, says less
+            (1100, "setToDay", Some((DAY, 1100))),
+            (1101, "week", Some((DAY, 1100))), // their phone did not know yet
+            (1201, "offSince1200", None),
+            (1202, "setToDay", Some((DAY, 1202))),
+            (1203, "setToOff", None),
+            (1301, "answerWithDay", Some((DAY, 1300))),
+        ] {
+            assert_eq!(timer_after(&store, PN, ts, name), expected, "{ts} {name}");
+        }
+        assert_eq!(unread(&store, PN), 6, "a change of the timer is no message");
+        // A time in the future would keep out every later change.
+        assert_eq!(timer_after(&store, BOSS, 1000, "answerWithDay"), Some((DAY, 1000)));
+    }
+
+    #[test]
+    fn a_timer_belongs_to_a_person_and_to_our_account() {
+        let store = seeded();
+        timer_after(&store, PN, 1301, "answerWithDay");
+        assert_eq!(timer_after(&store, LID, 1001, "week"), Some((WEEK, 900)));
+        store.learn(&jid(LID), &jid(PN)).unwrap();
+        assert_eq!(store.timer(&jid(PN)).unwrap(), Some((DAY, 1300)));
+
+        timer_after(&store, BOSS, 1001, "week");
+        timer_after(&store, "777@lid", 1201, "offSince1200");
+        store.learn(&jid("777@lid"), &jid(BOSS)).unwrap();
+        assert_eq!(store.timer(&jid(BOSS)).unwrap(), None);
+
+        store.set_me(&jid("447000000000@s.whatsapp.net"), None).unwrap();
+        assert_eq!(store.timer(&jid(LID)).unwrap(), None);
     }
 
     #[test]
