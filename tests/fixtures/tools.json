@@ -309,7 +309,7 @@
     "content": [
      {
       "type": "text",
-      "text": "{\n \"messages\": [\n  {\n   \"id\": \"B\",\n   \"time\": \"2025-12-24 15:28:20\",\n   \"from\": \"Priya\",\n   \"text\": \"or dinner\",\n   \"reply_to\": \"A\"\n  },\n  {\n   \"id\": \"C\",\n   \"time\": \"2025-12-24 15:30:00\",\n   \"from\": \"Me\",\n   \"text\": \"ok\"\n  }\n ]\n}"
+      "text": "{\n \"chat\": \"Priya\",\n \"jid\": \"555@lid\",\n \"messages\": [\n  {\n   \"id\": \"B\",\n   \"time\": \"2025-12-24 15:28:20\",\n   \"from\": \"Priya\",\n   \"text\": \"or dinner\",\n   \"reply_to\": \"A\"\n  },\n  {\n   \"id\": \"C\",\n   \"time\": \"2025-12-24 15:30:00\",\n   \"from\": \"Me\",\n   \"text\": \"ok\"\n  }\n ]\n}"
      }
     ]
    }

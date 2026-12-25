@@ -222,16 +222,17 @@ impl Server {
         filled("query", &args.query)?;
         let limit = within(args.limit, 200)?;
         let warning = self.0.fresh().await?;
-        let chat = match &args.chat {
+        let jid = match &args.chat {
             Some(chat) => {
                 filled("chat", chat)?;
                 Some(self.0.resolve(chat, false).await?)
             }
             None => None,
         };
-        let search = Search { chat: chat.as_ref(), query: Some(&args.query), before: None, limit };
-        let messages = self.0.store().messages(&search)?;
-        reply(&Messages { warning, chat: None, jid: None, messages })
+        let store = self.0.store();
+        let messages = store.messages(&Search { chat: jid.as_ref(), query: Some(&args.query), before: None, limit })?;
+        let chat = jid.as_ref().map(|jid| store.name(jid)).transpose()?;
+        reply(&Messages { warning, chat, jid: jid.map(|jid| jid.to_string()), messages })
     }
 
     #[tool(
@@ -353,8 +354,8 @@ mod tests {
     }
 
     /// Byte for byte the replies of version 1: values, order of the fields, and indentation. Some things were changed in
-    /// the recording on purpose: chosen names are marked with `~`, the list of candidates has them last, and the last
-    /// reply keeps the quote that the fake connection of version 1 lost.
+    /// the recording on purpose: chosen names are marked with `~`, the list of candidates has them last, a search in
+    /// one chat names that chat, and the last reply keeps the quote that the fake connection of version 1 lost.
     #[tokio::test]
     async fn replies_are_the_same_as_in_version_1() {
         let client = connect(recorded_store(), ONLINE).await;
@@ -452,6 +453,14 @@ mod tests {
         );
         assert_eq!(BASE64_STANDARD.decode(reply["content"][1]["data"].as_str().unwrap()).unwrap(), on_disk);
         assert!(client.error("list_chats", json!({})).await.contains("not linked yet"));
+    }
+
+    #[tokio::test]
+    async fn a_search_names_the_chat_it_guessed_even_without_a_match() {
+        let client = connect(recorded_store(), ONLINE).await;
+        let reply = client.call("search_messages", &json!({"query": "zzz", "chat": "tea"})).await;
+        let reply: Value = from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reply, json!({"chat": "Team", "jid": GROUP, "messages": []}));
     }
 
     #[tokio::test(start_paused = true)]
