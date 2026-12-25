@@ -137,6 +137,22 @@ fn clip(text: &str, length: usize) -> String {
     }
 }
 
+/// Emoji or nothing. Reactions are shown next to names, so their text must not be able to pass for a name or number.
+fn is_emoji(text: &str) -> bool {
+    let chars: Vec<_> = text.chars().filter(|c| *c != '\u{fe0f}').collect();
+    let fits = |(i, c): (usize, &char)| match c {
+        '0'..='9' | '#' | '*' => chars.get(i + 1) == Some(&'\u{20e3}'), // only as a key, like 1️⃣
+        '\u{200d}' | '\u{20e3}' | '\u{e0020}'..='\u{e007f}' // what joins several into one
+        | '©' | '®' | '‼' | '⁉' | '™' | 'ℹ' | 'Ⓜ' | '〰' | '〽' | '㊗' | '㊙' | '🅰' | '🅱' | '🅾' | '🅿' | '🆎'
+        | '🆑'..='🆚' | '\u{1f1e6}'..='\u{1f1ff}' // flags
+        | '\u{2190}'..='\u{21ff}' | '\u{2300}'..='\u{23ff}' | '\u{25a0}'..='\u{2775}' | '\u{2794}'..='\u{27bf}'
+        | '\u{2900}'..='\u{297f}' | '\u{2b00}'..='\u{2bff}' | '\u{1f000}'..='\u{1f0ff}'
+        | '\u{1f200}'..='\u{1faff}' => true,
+        _ => false,
+    };
+    text.chars().count() <= 16 && chars.iter().enumerate().all(fits)
+}
+
 pub struct Store {
     db: Connection,
 }
@@ -441,9 +457,7 @@ impl Store {
     /// The message can still be on its way, so the reaction is kept without it as well.
     fn react(&self, chat: &Jid, sender: &Jid, ts: u64, reaction: &ReactionMessage) -> Result<bool> {
         let Some(id) = reaction.key.as_ref().and_then(|key| key.id.as_deref()) else { return Ok(false) };
-        // The text is shown next to names, so it must not be able to pass for one.
-        let odd = |c: char| c.is_ascii_alphabetic() || c.is_whitespace() || c == ',';
-        if reaction.text().chars().count() > 16 || reaction.text().contains(odd) {
+        if !is_emoji(reaction.text()) {
             return Ok(false);
         }
         let newest = self.run(
@@ -976,10 +990,19 @@ pub mod tests {
         store.message(&from_boss).unwrap();
         assert_eq!(store.name(&boss).unwrap(), "~Priya - Priya (old number)");
         assert!(!store.find("Priya").unwrap().iter().any(|found| found.exact && found.jid == boss));
-        for odd in ["👍 Me, ❤️", "Me", &"❤️".repeat(9)] {
-            arrive(&store, "R", (PN, PN), 1002, &reaction("A", odd));
+        let shown = |emoji: &str| {
+            arrive(&store, "R", (PN, PN), 1002, &reaction("A", ""));
+            arrive(&store, "R", (PN, PN), 1002, &reaction("A", emoji));
+            read(&store, PN)[0].reactions.clone()
+        };
+        let long = "❤️".repeat(9);
+        for odd in ["👍 Me, ❤️", "Me", &long, "Мама", "प्रिया", "👍，Ｍｅ", "🄼🄴", "+919000000003", "9️1️9️", "9", "👍\n"] {
+            assert_eq!(shown(odd), None, "{odd}");
         }
-        assert_eq!(read(&store, PN)[0].reactions, None);
+        // One of every sort that phones offer: tones, families, flags, keycaps, letters and old symbols.
+        for emoji in ["❤️", "👍🏽", "👨‍👩‍👧‍👦", "🇮🇳", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "1️⃣", "#️⃣", "🅰️", "Ⓜ️", "ℹ️", "™️", "‼️", "㊗️", "〰️", "🫠", "⭐", "🀄", "↔️", "⌚", "♥"] {
+            assert_eq!(shown(emoji), Some(format!("{emoji} Priya")));
+        }
     }
 
     #[test]
