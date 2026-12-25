@@ -827,9 +827,12 @@ pub mod tests {
     }
 
     /// The messages in `tests/fixtures/messages.json` were made with Baileys.
-    pub fn recorded(section: &str, name: &str) -> Message {
+    pub fn recorded_bytes(section: &str, name: &str) -> Vec<u8> {
         let recorded: serde_json::Value = from_str(include_str!("../tests/fixtures/messages.json")).unwrap();
-        Message::decode(&*unhex(&recorded[section][name])).unwrap()
+        unhex(&recorded[section][name])
+    }
+    pub fn recorded(section: &str, name: &str) -> Message {
+        Message::decode(&*recorded_bytes(section, name)).unwrap()
     }
     fn sealed(name: &str) -> Message {
         recorded("edits", name)
@@ -1013,7 +1016,7 @@ pub mod tests {
             degrees_latitude: Some(12.5),
             degrees_longitude: Some(80.25),
             name: Some("Beach".into()),
-            context_info: None,
+            ..LocationMessage::default()
         };
         let photo = Message { image_message: Some(ImageMessage::default().into()), ..Message::default() };
         let photo = FutureProofMessage { message: Some(photo.into()) };

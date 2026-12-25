@@ -251,21 +251,26 @@ message Message {
   message ImageMessage {
     optional string mimetype = 2;
     optional string caption = 3;
+    optional bytes jpegThumbnail = 16;
     optional ContextInfo contextInfo = 17;
   }
   message VideoMessage {
     optional string mimetype = 2;
+    optional uint32 seconds = 5;
     optional string caption = 7;
+    optional bytes jpegThumbnail = 16;
     optional ContextInfo contextInfo = 17;
   }
   message AudioMessage {
     optional string mimetype = 2;
+    optional uint32 seconds = 5;
     optional bool ptt = 6;
     optional ContextInfo contextInfo = 17;
   }
   message DocumentMessage {
     optional string mimetype = 2;
     optional string fileName = 8;
+    optional bytes jpegThumbnail = 16;
     optional ContextInfo contextInfo = 17;
     optional string caption = 20;
   }
@@ -275,6 +280,7 @@ message Message {
   }
   message ContactMessage {
     optional string displayName = 1;
+    optional string vcard = 16;
     optional ContextInfo contextInfo = 17;
   }
   message ContactsArrayMessage {
@@ -285,6 +291,7 @@ message Message {
     optional double degreesLatitude = 1;
     optional double degreesLongitude = 2;
     optional string name = 3;
+    optional bytes jpegThumbnail = 16;
     optional ContextInfo contextInfo = 17;
   }
   message LiveLocationMessage {

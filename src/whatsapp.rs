@@ -309,9 +309,10 @@ pub mod tests {
     use super::*;
     use crate::{
         protocol::client::State,
-        store::tests::{BOSS, GROUP, LID, PN, arrive, jid, name_group, recorded, reply, seeded, text},
+        store::tests::{BOSS, GROUP, LID, PN, arrive, jid, name_group, recorded, recorded_bytes, reply, seeded, text},
     };
     use anyhow::Error;
+    use prost::Message as _;
     use futures_util::future::{BoxFuture, FutureExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
@@ -441,6 +442,18 @@ pub mod tests {
         inbox.message(&envelope("C", PN, "P"), &recorded("timers", "setToOff")).unwrap();
         wa.send("Priya", "hi", None).await.unwrap();
         assert_eq!(sent(), text("hi"), "the timer was turned off");
+    }
+
+    #[tokio::test]
+    async fn a_quote_keeps_what_a_phone_shows_of_the_original() {
+        let (_dir, wa, link, inbox) = app(seeded(), ONLINE);
+        for name in ["photo", "video", "voice", "document", "place", "contact"] {
+            inbox.message(&envelope(name, PN, "P"), &recorded("quotes", name)).unwrap();
+            wa.send("Priya", "ok", Some(name)).await.unwrap();
+            let sent = link.sent.lock().unwrap().pop().unwrap().1;
+            let quoted = sent.extended_text_message.unwrap().context_info.unwrap().quoted_message.unwrap();
+            assert_eq!(quoted.encode_to_vec(), recorded_bytes("quotes", name), "{name}");
+        }
     }
 
     #[tokio::test]
