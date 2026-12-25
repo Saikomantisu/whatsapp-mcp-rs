@@ -2,14 +2,14 @@
 use crate::{
     describe::quotable,
     protocol::{
-        client::{Connection, Inbox, Link},
+        client::{Connection, Inbox, Link, Unconfirmed},
         jid::Jid,
         message::{Envelope, person},
         proto::{ContextInfo, Message, message::ExtendedTextMessage},
     },
     store::{Found, Incoming, Store},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use image::{ImageFormat, Luma};
 use qrcode::QrCode;
 use serde::Serialize;
@@ -252,7 +252,14 @@ impl WhatsApp {
             None => Message { conversation: Some(text.into()), ..Message::default() },
             Some(id) => self.reply(&jid, text, id)?,
         };
-        let id = self.link.send(jid.clone(), message.clone()).await?;
+        let (id, unconfirmed) = match self.link.send(jid.clone(), message.clone()).await {
+            Ok(id) => (id, None),
+            // It may have arrived, so the chat has to show it.
+            Err(error) => match error.downcast::<Unconfirmed>() {
+                Ok(error) => (error.id.clone(), Some(error)),
+                Err(error) => return Err(error),
+            },
+        };
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let sent =
             Incoming { chat: &jid, sender: &jid, from_me: true, id: &id, ts, push_name: None, message: &message };
@@ -261,7 +268,7 @@ impl WhatsApp {
             // It did go out: reporting a failure would make the model send it twice.
             eprintln!("could not store a sent message: {error:#}");
         }
-        Ok(Sent { jid, id })
+        unconfirmed.map_or(Ok(Sent { jid, id }), |error| Err(anyhow!(error)))
     }
 
     fn reply(&self, chat: &Jid, text: &str, to: &str) -> Result<Message> {
@@ -287,6 +294,7 @@ pub mod tests {
         protocol::client::State,
         store::tests::{BOSS, GROUP, LID, PN, arrive, jid, name_group, reply, seeded, text},
     };
+    use anyhow::Error;
     use futures_util::future::{BoxFuture, FutureExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
@@ -297,6 +305,8 @@ pub mod tests {
         pub state: Mutex<State>,
         pub sent: Mutex<Vec<(Jid, Message)>>,
         pub woken: AtomicUsize,
+        /// What the next message fails with.
+        pub failure: Mutex<Option<Error>>,
     }
 
     impl Link for FakeLink {
@@ -310,7 +320,8 @@ pub mod tests {
             let mut sent = self.sent.lock().unwrap();
             sent.push((to, message));
             let id = format!("S{}", sent.len() + 1); // counts from S2, like the recording of version 1
-            async { Ok(id) }.boxed()
+            let failure = self.failure.lock().unwrap().take();
+            async { failure.map_or(Ok(id), Err) }.boxed()
         }
         fn find_number(&self, digits: String) -> BoxFuture<'_, Result<Option<Jid>>> {
             let found = (!digits.starts_with("911111")).then(|| Jid::new(&digits, "s.whatsapp.net", 0));
@@ -409,6 +420,21 @@ pub mod tests {
 
         arrive(&wa.store(), "Z", (BOSS, BOSS), 1, &text("x"));
         assert!(refusal(wa.send("Priya", "yes", Some("Z"))).await.contains("No message with id Z in that chat."));
+    }
+
+    #[tokio::test]
+    async fn a_message_that_may_have_gone_out_is_stored() {
+        let (_dir, wa, link, inbox) = app(seeded(), ONLINE);
+        *link.failure.lock().unwrap() = Some(anyhow!("the message was not sent: no keys"));
+        assert!(refusal(wa.send("Priya", "never left", None)).await.contains("no keys"));
+        assert_eq!(wa.store().count_messages().unwrap(), 1);
+
+        *link.failure.lock().unwrap() = Some(anyhow!(Unconfirmed { id: "U".into(), why: "no answer" }));
+        let refused = refusal(wa.send("Priya", "maybe", None)).await;
+        assert!(refused.contains("unknown") && refused.contains("Do not send it again"), "{refused}");
+        assert_eq!(wa.store().count_messages().unwrap(), 2);
+        // Also after a restart, for a device that got the message but could not read it.
+        assert_eq!(inbox.sent_before(&jid(PN), "U"), Some(text("maybe")));
     }
 
     #[tokio::test]

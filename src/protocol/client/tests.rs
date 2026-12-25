@@ -41,6 +41,11 @@ fn why<T>(result: Result<T>) -> String {
     format!("{:#}", result.err().expect("this should have failed"))
 }
 
+/// The id of a message that left without a confirmation.
+fn unconfirmed(sent: &Result<String>) -> Option<&str> {
+    sent.as_ref().err()?.downcast_ref::<Unconfirmed>().map(|error| &*error.id)
+}
+
 // ---- the network ----
 
 /// Every connection the client makes arrives in the test as a `Server`.
@@ -817,6 +822,7 @@ async fn a_failed_send_says_what_happened() {
             }
         };
         let (sent, ()) = join!(world.say("x"), answer);
+        assert_eq!(unconfirmed(&sent), None);
         let why = why(sent);
         assert!(why.starts_with("the message was not sent") && why.contains(reason), "{why}");
         server.quiet().await;
@@ -828,7 +834,9 @@ async fn a_failed_send_says_what_happened() {
             let message = world.serve(&mut server).await;
             server.send(accepted(&message).attr("error", code));
         };
-        assert!(why(join!(world.say("x"), refuse).0).contains(hint));
+        let sent = join!(world.say("x"), refuse).0;
+        assert_eq!(unconfirmed(&sent), None);
+        assert!(why(sent).contains(hint));
     }
 
     // Whoever wanted it has given up before the message went out.
@@ -845,8 +853,9 @@ async fn a_failed_send_says_what_happened() {
     assert!(why(world.say("x").await).contains("not sent: WhatsApp did not answer in time"));
     assert_eq!(start.elapsed().as_secs(), 30);
     server.expect("iq").await;
-    let sent = join!(world.say("x"), world.serve(&mut server)).0;
-    assert!(why(sent).contains("unknown whether the message was delivered"));
+    let (sent, message) = join!(world.say("x"), world.serve(&mut server));
+    assert_eq!(unconfirmed(&sent), message.get("id"));
+    assert!(why(sent).contains("did not answer in time. It is unknown whether the message was delivered"));
 
     // The connection goes away, before and after the message went out.
     server.answer_to(node("notification", &[("id", "N"), ("from", ANN_LID), ("type", "devices")])).await;
@@ -864,7 +873,8 @@ async fn a_failed_send_says_what_happened() {
         message
     };
     let (sent, message) = join!(world.say("x"), drop_it);
-    assert!(why(sent).contains("unknown whether the message was delivered"));
+    assert_eq!(unconfirmed(&sent), message.get("id"));
+    assert!(why(sent).contains("was lost. It is unknown whether the message was delivered"));
     assert!(why(world.say("x").await).contains("not connected"));
 
     let mut server = world.connection().await;

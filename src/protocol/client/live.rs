@@ -1,6 +1,6 @@
 //! One connection, from the handshake to its end: login, linking, and answering everything that arrives.
 use super::{
-    Client, Command, Connection, End, Reply, Wire, note,
+    Client, Command, Connection, End, Reply, Unconfirmed, Wire, note,
     send::{Again, DeviceLists, Parcel},
 };
 use crate::protocol::{
@@ -216,11 +216,11 @@ impl Client {
             self.next_code(NEXT_CODE)?;
         }
         let late: Vec<_> = self.live.waiting.extract_if(|_, (until, _)| *until <= now).collect();
-        for (_, (_, asked)) in late {
+        for (id, (_, asked)) in late {
             match asked {
                 Asked::PrekeysLater => self.count_prekeys(),
                 Asked::PrekeyCount | Asked::PrekeyUpload => self.prekeys_later(),
-                asked => fail(asked, "WhatsApp did not answer in time"),
+                asked => fail(id, asked, "WhatsApp did not answer in time"),
             }
         }
         match self.live.pulse.check(now, SystemTime::now()) {
@@ -236,8 +236,8 @@ impl Client {
 
     /// Nothing that was asked will be answered any more.
     pub(super) fn drop_requests(&mut self) {
-        for (_, asked) in mem::take(&mut self.live.waiting).into_values() {
-            fail(asked, "the connection to WhatsApp was lost");
+        for (id, (_, asked)) in mem::take(&mut self.live.waiting) {
+            fail(id, asked, "the connection to WhatsApp was lost");
         }
     }
 
@@ -550,14 +550,11 @@ impl Client {
 }
 
 /// Tells whoever is waiting for the answer.
-fn fail(asked: Asked, why: &str) {
+fn fail(id: String, asked: Asked, why: &'static str) {
     match asked {
         Asked::Number(reply) => drop(reply.send(Err(anyhow!("{why}")))),
         Asked::Parcel(parcel) => parcel.fail(&anyhow!("{why}")),
-        Asked::Delivery(reply) => {
-            let advice = "It is unknown whether the message was delivered. Check the chat before sending it again";
-            drop(reply.send(Err(anyhow!("{why}. {advice}"))));
-        }
+        Asked::Delivery(reply) => drop(reply.send(Err(anyhow!(Unconfirmed { id, why })))),
         Asked::Nothing | Asked::PrekeyCount | Asked::PrekeyUpload | Asked::PrekeysLater | Asked::Again(_) => {}
     }
 }

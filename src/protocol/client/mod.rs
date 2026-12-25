@@ -19,7 +19,7 @@ use futures_util::{FutureExt, future::BoxFuture};
 use live::Live;
 use send::{DeviceLists, Recent, Tally};
 use std::{
-    fs,
+    fmt, fs,
     future::pending,
     io::ErrorKind,
     panic::AssertUnwindSafe,
@@ -60,12 +60,28 @@ pub struct State {
     pub detail: Option<String>,
 }
 
+/// `Link::send` failed after the message had left: `error.downcast_ref::<Unconfirmed>()`. It may arrive all the same.
+#[derive(Debug)]
+pub struct Unconfirmed {
+    pub id: String,
+    pub why: &'static str,
+}
+
+impl fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let advice = "It is unknown whether the message was delivered, even if it shows in the chat here. \
+            Do not send it again unless the user has checked the chat on their phone";
+        write!(f, "{}. {advice}", self.why)
+    }
+}
+
 /// What the app needs from the connection. A trait so that tests can use a fake.
 pub trait Link: Send + Sync {
     fn state(&self) -> State;
     /// Connects again if the client gave up, for example because no one scanned the QR codes in time.
     fn wake(&self);
-    /// Sends to one person and returns the message id once the server has accepted it.
+    /// Sends to one person and returns the message id once the server has accepted it. Fails with `Unconfirmed` when
+    /// the message left but the server never answered. After any other error, it was not sent.
     fn send(&self, to: Jid, message: Message) -> BoxFuture<'_, Result<String>>;
     /// The address of a phone number (digits only), or None when it is not on WhatsApp.
     fn find_number(&self, digits: String) -> BoxFuture<'_, Result<Option<Jid>>>;
