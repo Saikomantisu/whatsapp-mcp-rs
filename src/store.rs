@@ -279,10 +279,18 @@ impl Store {
         if !from_me && incoming.push_name.is_some() {
             self.save_contact(sender, None, incoming.push_name)?;
         }
+        // The message itself can still come after we had given up on it.
+        let filled = "UPDATE messages SET kind = ?, text = ?, reply_to = ?, raw = ? WHERE chat = ? AND id = ? AND sender = ? AND kind = 'unsupported'";
+        let raw = raw(chat, sender, incoming);
+        if info.kind != "unsupported"
+            && self.run(filled, params![info.kind, info.text, info.reply_to, raw, chat, id, sender])? > 0
+        {
+            return Ok(true);
+        }
         // A resent copy must not undo an edit or a delete that was already applied.
         let new = self.run(
             "INSERT OR IGNORE INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-            params![chat, id, ts, sender, from_me, info.kind, info.text, info.reply_to, raw(chat, sender, incoming)],
+            params![chat, id, ts, sender, from_me, info.kind, info.text, info.reply_to, raw],
         )? > 0;
         if new {
             self.run(
@@ -750,6 +758,23 @@ pub mod tests {
         let mut shown = texts(&store, PN);
         shown.sort();
         assert_eq!(shown, [unread, unread, unread, unread, "at five", "lunch at 100%?"]);
+    }
+
+    #[test]
+    fn a_message_we_had_given_up_on_can_still_arrive() {
+        let store = seeded();
+        let nothing = Message::default();
+        for message in [&nothing, &nothing, &reply("at five", "A"), &nothing, &text("other")] {
+            arrive(&store, "N", (PN, PN), 1001, message);
+        }
+        let [_, late] = &read(&store, PN)[..] else { panic!("two messages expected") };
+        assert_eq!((&*late.text, late.reply_to.as_deref(), late.edited), ("at five", Some("A"), false));
+        assert_eq!(unread(&store, PN), 2);
+        assert!(store.original("N", &jid(PN)).unwrap().message.extended_text_message.is_some());
+        // Someone else's message with that id is not the one that was missing.
+        arrive(&store, "M", (PN, PN), 1002, &nothing);
+        arrive(&store, "M", (PN, "me"), 1002, &text("forged"));
+        assert_eq!(texts(&store, PN)[2], "[unsupported message]");
     }
 
     #[test]

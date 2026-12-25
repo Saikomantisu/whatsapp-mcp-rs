@@ -14,7 +14,7 @@ use crate::protocol::{
     },
     node::Node,
     pairing,
-    proto::message::protocol_message::Type::HistorySyncNotification,
+    proto::{Message, message::protocol_message::Type::HistorySyncNotification},
     session::Undecryptable,
 };
 use anyhow::{Result, anyhow};
@@ -495,11 +495,17 @@ impl Client {
         }
         match self.read(&envelope) {
             Ok(history_notice) => {
+                if envelope.payloads.iter().all(|payload| payload.kind.is_none()) {
+                    self.unreadable(node, &envelope)?;
+                }
                 self.live.out.extend(handled(node, &envelope, &self.device));
                 self.live.out.extend(history_notice.then(|| history_received(&envelope)));
             }
             Err(error) if error.downcast_ref::<Undecryptable>().is_some() => {
                 let attempt = self.asked.count(&envelope.id, &envelope.sender);
+                if attempt > MAX_ATTEMPTS {
+                    self.unreadable(node, &envelope)?;
+                }
                 let with_keys = (KEYS_FROM_ATTEMPT..=MAX_ATTEMPTS).contains(&attempt);
                 let keys = with_keys.then(|| self.keys.retry_keys()).transpose()?;
                 self.live.out.extend(retry_request(node, attempt, &self.device, keys));
@@ -507,6 +513,17 @@ impl Client {
             Err(error) => return Err(error.into()),
         }
         Ok(())
+    }
+
+    /// Hands over an empty message, which is shown as one we cannot read. It is about to be acknowledged, and will
+    /// not come again.
+    fn unreadable(&self, node: &Node, envelope: &Envelope) -> Result<()> {
+        // The sender marks what is no message of its own, such as a reaction.
+        let hidden = node.children().iter().any(|part| part.get("decrypt-fail") == Some("hide"));
+        if hidden || envelope.peer || envelope.one_to_one().is_none() {
+            return Ok(());
+        }
+        self.inbox.message(envelope, &Message::default())
     }
 
     /// Decrypts a message and hands it over in one step: when the app cannot save it, it was never decrypted.

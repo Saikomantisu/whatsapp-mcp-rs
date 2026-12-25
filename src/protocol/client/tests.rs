@@ -566,6 +566,46 @@ async fn asks_again_for_what_it_cannot_read() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_message_that_cannot_be_read_is_not_hidden() {
+    let (world, mut server) = World::online().await;
+    let from = |id, who| node("message", &[("id", id), ("from", who), ("t", "1700000001")]);
+    let enc = |kind| node("enc", &[("type", kind)]).bytes([1, 2, 3]);
+    let trace = ["900000000002@lid them: "];
+
+    // Only the phone gets the photo.
+    let withheld = from("V1", ANN_LID).nodes([node("unavailable", &[("type", "view_once")])]);
+    assert_eq!(server.answer_to(withheld).await.tag, "ack");
+    assert_eq!(world.heard(), trace);
+    server.answer_to(from("U1", ANN_LID).nodes([enc("new kind")])).await;
+    assert_eq!(world.heard(), trace);
+
+    // As long as we ask for it, it may still come.
+    let hide = |node: Node| node.attr("decrypt-fail", "hide"); // a reaction, for example
+    let (first, second) = (vec![hide(enc("msg"))], vec![enc("msg"), hide(Node::new("meta"))]);
+    let cases = [("B1", vec![enc("msg")], &trace[..]), ("H1", first, &[]), ("H2", second, &[])];
+    for (id, parts, shown) in cases {
+        let broken = from(id, ANN_LID).nodes(parts);
+        for _ in 1..=5 {
+            assert_eq!(server.answer_to(broken.clone()).await.get("type"), Some("retry"));
+        }
+        assert!(world.heard().is_empty());
+        assert_eq!(server.answer_to(broken).await.tag, "ack");
+        assert_eq!(world.heard(), shown);
+    }
+
+    // Not from a chat between two people.
+    server.answer_to(from("P1", "99@lid").attr("category", "peer")).await;
+    server.answer_to(from("G1", "123@g.us").attr("participant", ANN_LID)).await;
+    assert!(world.heard().is_empty());
+
+    // Not acknowledged until the app has saved it.
+    world.app.full.store(true, Relaxed);
+    server.send(from("V2", ANN_LID).nodes([Node::new("unavailable")]));
+    world.until(|state| state.connection == Connection::Offline).await;
+    assert!(server.from_client.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn follows_a_person_from_the_phone_number_to_the_lid() {
     let (world, mut server) = World::online().await;
     server.answer_to(world.ann.writes("A1", ANN, &text("by number"))).await;
@@ -628,7 +668,8 @@ async fn shows_messages_from_broadcast_lists_and_damaged_ones() {
     let damaged = Node::new("enc").attr("v", 2).attr("type", kind.as_str()).bytes(bytes);
     let damaged = node("message", &[("id", "D1"), ("from", ANN_LID), ("t", "1700000001")]).nodes([damaged]);
     assert_eq!(server.answer_to(damaged).await.get("type"), Some("inactive"));
-    assert_eq!(world.heard(), ["1700000000@broadcast them: new address", "900000000002@lid them: "]);
+    let empty = "1700000000@broadcast them: "; // H1 has no content
+    assert_eq!(world.heard(), ["1700000000@broadcast them: new address", empty, "900000000002@lid them: "]);
 }
 
 #[tokio::test(start_paused = true)]

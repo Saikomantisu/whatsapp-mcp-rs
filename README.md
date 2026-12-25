@@ -73,6 +73,7 @@ A name that starts with `~` was chosen by that person and does not prove who the
 
 - **Groups.** Group messages are not stored, and you cannot send to a group.
 - **Media.** A photo or file shows up as a label such as `[image]`. You cannot open or send one.
+- **Messages that only the phone gets.** A view-once photo, for example, shows up as `[unsupported message]`. Open it on the phone.
 - **Old messages.** Only messages that arrive after you link are stored.
 - **Your saved names.** The names in your phone's contacts are not synced, so people appear under their `~` name.
 - **Read status from the phone.** A chat stays unread here until you answer it, even if you read it on the phone.
