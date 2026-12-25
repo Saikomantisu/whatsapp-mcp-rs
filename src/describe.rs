@@ -97,6 +97,8 @@ fn other(content: &Message) -> Option<(&'static str, String)> {
     } else if let Some(body) = poll.into_iter().flatten().next() {
         let options: Vec<_> = body.options.iter().map(|option| option.option_name()).collect();
         Some(("poll", format!("[poll] {}: {}", body.name(), options.join(" / "))))
+    } else if content.secret_encrypted_message.is_some() {
+        Some(("unsupported", "[change to an earlier message that could not be read]".into()))
     } else {
         // Reading skips the kinds we do not know, which leaves nothing. Say so, rather than hide that something came.
         let unknown = Message { message_context_info: None, ..content.clone() } == Message::default();

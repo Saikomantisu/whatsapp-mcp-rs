@@ -1,7 +1,10 @@
 //! `<message>`, `<receipt>` and `<ack>`: what they mean and how to answer them.
 use super::{jid::Jid, keys::Device, node::Node, proto, session::Kind};
+use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
 use anyhow::{Context, Result, bail, ensure};
+use hkdf::Hkdf;
 use prost::Message as _;
+use sha2::Sha256;
 
 /// How often to ask for one message before giving up. WhatsApp stops answering after that as well.
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -159,6 +162,27 @@ pub fn unpad(plaintext: &[u8]) -> Result<proto::Message> {
         context.message_secret = context.message_secret.take().or(outer.message_secret);
     }
     Ok(inner)
+}
+
+/// Newer phones encrypt an edit once more, with a secret that came with the original message. `author` holds the
+/// addresses of the person who wrote both: the phone uses one of them, and does not say which.
+pub fn open_edit(
+    sealed: &proto::message::SecretEncryptedMessage,
+    secret: &[u8],
+    author: &[Jid],
+) -> Option<proto::message::ProtocolMessage> {
+    let id = sealed.target_message_key.as_ref()?.id.as_deref()?;
+    let iv: &[u8; 12] = sealed.enc_iv().try_into().ok()?;
+    let mut pairs = author.iter().flat_map(|original| author.iter().map(move |edit| format!("{id}{original}{edit}")));
+    let plaintext = pairs.find_map(|about| {
+        let mut key = [0; 32];
+        let info = [about.as_bytes(), b"Message Edit"];
+        Hkdf::<Sha256>::new(None, secret).expand_multi_info(&info, &mut key).ok()?;
+        Aes256Gcm::new(&key.into()).decrypt(iv.into(), sealed.enc_payload()).ok()
+    })?;
+    let mut edit = *proto::Message::decode(&*plaintext).ok()?.protocol_message?;
+    edit.key.clone_from(&sealed.target_message_key); // the one inside may be missing
+    Some(edit)
 }
 
 /// One device's encrypted copy of an outgoing message.

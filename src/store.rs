@@ -4,9 +4,12 @@ use crate::{
     protocol::{
         jid::Jid,
         keys::SETTINGS,
+        message::open_edit,
         proto::{
             Message, MessageKey, WebMessageInfo,
-            message::{ProtocolMessage, ReactionMessage, protocol_message::Type},
+            message::{
+                ProtocolMessage, ReactionMessage, protocol_message::Type, secret_encrypted_message::SecretEncType,
+            },
         },
     },
 };
@@ -256,7 +259,8 @@ impl Store {
         let sender = me.map_or_else(|| self.canon(incoming.sender), Ok)?;
         let content = content(incoming.message);
         self.tx(|| {
-            let changed = if let Some(change) = &content.protocol_message {
+            let opened = self.open_edit(&chat, &sender, content)?;
+            let changed = if let Some(change) = opened.as_ref().or(content.protocol_message.as_deref()) {
                 self.change(&chat, &sender, incoming, change)?
             } else if let Some(reaction) = &content.reaction_message {
                 self.react(&chat, &sender, reaction)?
@@ -290,6 +294,27 @@ impl Store {
         Ok(new)
     }
 
+    /// The edit inside an encrypted one, if there is one and it can be read.
+    fn open_edit(&self, chat: &Jid, sender: &Jid, content: &Message) -> Result<Option<ProtocolMessage>> {
+        let Some(sealed) = &content.secret_encrypted_message else { return Ok(None) };
+        let id = sealed.target_message_key.as_ref().and_then(|key| key.id.as_deref());
+        let (Some(id), true) = (id, sealed.secret_enc_type == Some(SecretEncType::MessageEdit as i32)) else {
+            return Ok(None);
+        };
+        let Some(secret) = self.secret(chat, id, sender)? else { return Ok(None) };
+        let author: Vec<_> = [Some(sender.clone()), self.phone_jid(sender)?].into_iter().flatten().collect();
+        Ok(open_edit(sealed, &secret, &author))
+    }
+
+    /// What later edits of a message are encrypted with. Only for the one who wrote it.
+    fn secret(&self, chat: &Jid, id: &str, sender: &Jid) -> Result<Option<Vec<u8>>> {
+        let sql = "SELECT raw FROM messages WHERE chat = ? AND id = ? AND sender = ?";
+        let raw = self.one::<Option<Vec<u8>>>(sql, params![chat, id, sender])?.flatten();
+        let message = raw.and_then(|raw| WebMessageInfo::decode(&*raw).ok()?.message);
+        let secret = |message: &Message| message.message_context_info.as_ref()?.message_secret.clone();
+        Ok(message.and_then(|message| secret(&message).or_else(|| secret(content(&message)))))
+    }
+
     /// An edit or a delete. The id in it can be any id, so it only counts for messages its sender wrote in this chat.
     fn change(&self, chat: &Jid, sender: &Jid, incoming: &Incoming<'_>, change: &ProtocolMessage) -> Result<bool> {
         let Some(id) = change.key.as_ref().and_then(|key| key.id.as_deref()) else { return Ok(false) };
@@ -306,9 +331,13 @@ impl Store {
             let ts = i64::try_from(incoming.ts).unwrap_or(0);
             Ok(changed > 0 || may_add && self.run(added, params![chat, id, ts, sender, incoming.from_me])? > 0)
         } else if change.r#type == Some(Type::MessageEdit as i32) {
-            let Some(message) = change.edited_message.as_deref() else { return Ok(false) };
-            let Some(info) = describe(message) else { return Ok(false) };
-            let edited = Incoming { id, message, ..*incoming };
+            let Some(mut message) = change.edited_message.as_deref().cloned() else { return Ok(false) };
+            let Some(info) = describe(&message) else { return Ok(false) };
+            // The next edit is encrypted with the secret of the original as well.
+            if let Some(secret) = self.secret(chat, id, sender)? {
+                message.message_context_info.get_or_insert_default().message_secret = Some(secret);
+            }
+            let edited = Incoming { id, message: &message, ..*incoming };
             let added = may_add && self.insert(chat, sender, &edited)?;
             let changed = self.run(
                 "UPDATE messages SET text = ?, edited = 1, raw = ? WHERE chat = ? AND id = ? AND sender = ? AND kind <> 'deleted'",
@@ -536,13 +565,17 @@ fn raw(chat: &Jid, sender: &Jid, incoming: &Incoming<'_>) -> Vec<u8> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::protocol::proto::{
-        ContextInfo,
-        message::{
-            AudioMessage, DocumentMessage, ExtendedTextMessage, FutureProofMessage, Ignored, ImageMessage,
-            LocationMessage, PollCreationMessage, poll_creation_message,
+    use crate::protocol::{
+        codec::tests::unhex,
+        proto::{
+            ContextInfo,
+            message::{
+                AudioMessage, DocumentMessage, ExtendedTextMessage, FutureProofMessage, Ignored, ImageMessage,
+                LocationMessage, PollCreationMessage, poll_creation_message,
+            },
         },
     };
+    use serde_json::from_str;
 
     pub const PN: &str = "919000000001@s.whatsapp.net";
     pub const LID: &str = "555@lid";
@@ -668,6 +701,55 @@ pub mod tests {
         assert_eq!((&*message.text, message.reactions.as_deref()), ("[deleted]", None));
         assert!(store.original("A", &jid(PN)).err().unwrap().to_string().contains("deleted"));
         assert_eq!(unread(&store, PN), 1);
+    }
+
+    /// The messages of `edits` in `tests/fixtures/messages.json` were made with Baileys.
+    fn sealed(name: &str) -> Message {
+        let recorded: serde_json::Value = from_str(include_str!("../tests/fixtures/messages.json")).unwrap();
+        Message::decode(&*unhex(&recorded["edits"][name])).unwrap()
+    }
+
+    #[test]
+    fn reads_edits_that_are_encrypted_once_more() {
+        let store = seeded();
+        store.learn(&jid(LID), &jid(PN)).unwrap();
+        let newest = || {
+            let last = read(&store, LID).pop().unwrap();
+            (last.id, last.text, last.edited)
+        };
+        arrive(&store, "O", (LID, LID), 1001, &sealed("original"));
+        // The author is named by either address, and every edit uses the secret of the original.
+        for (name, text) in [("byLid", "at six"), ("again", "at seven"), ("byPhone", "at eight")] {
+            arrive(&store, name, (LID, LID), 1002, &sealed(name));
+            assert_eq!(newest(), ("O".into(), text.into(), true));
+        }
+        assert_eq!((read(&store, LID).len(), unread(&store, LID)), (2, 2));
+        arrive(&store, "plain", (LID, LID), 1003, &edit("O", "at ten"));
+        arrive(&store, "again", (LID, LID), 1004, &sealed("again"));
+        assert_eq!(newest(), ("O".into(), "at seven".into(), true), "an edit of the old kind keeps the secret");
+
+        let from_me = seeded();
+        arrive(&from_me, "O", (PN, "me"), 1001, &sealed("original"));
+        arrive(&from_me, "E", (PN, "me"), 1002, &sealed("mine"));
+        assert_eq!(texts(&from_me, PN), ["lunch at 100%?", "at nine"]);
+    }
+
+    #[test]
+    fn an_encrypted_edit_that_cannot_be_read_is_not_hidden() {
+        let unread = "[change to an earlier message that could not be read]";
+        let store = seeded();
+        arrive(&store, "early", (PN, PN), 1001, &sealed("byPhone")); // before its message
+        arrive(&store, "O", (PN, PN), 1000, &sealed("original"));
+        let mut damaged = sealed("byPhone");
+        damaged.secret_encrypted_message.as_mut().unwrap().enc_payload.as_mut().unwrap()[0] ^= 1;
+        arrive(&store, "damaged", (PN, PN), 1002, &damaged);
+        let mut other = sealed("byPhone");
+        other.secret_encrypted_message.as_mut().unwrap().secret_enc_type = Some(4); // of a poll
+        arrive(&store, "other", (PN, PN), 1003, &other);
+        arrive(&store, "forged", (PN, "me"), 1004, &sealed("byPhone")); // someone else's message
+        let mut shown = texts(&store, PN);
+        shown.sort();
+        assert_eq!(shown, [unread, unread, unread, unread, "at five", "lunch at 100%?"]);
     }
 
     #[test]

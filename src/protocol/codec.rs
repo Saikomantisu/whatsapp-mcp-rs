@@ -323,7 +323,7 @@ impl<'a> Reader<'a> {
 
 /// `tests/fixtures/codec.json` was made with Baileys.
 #[cfg(test)]
-pub(super) mod tests {
+pub mod tests {
     use super::*;
     use rand::{Rng, SeedableRng, rngs::StdRng};
     use serde_json::Value;

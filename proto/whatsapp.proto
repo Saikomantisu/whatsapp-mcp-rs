@@ -208,6 +208,7 @@ message Message {
   optional Ignored pinInChatMessage = 63;
   optional PollCreationMessage pollCreationMessageV3 = 64;
   optional VideoMessage ptvMessage = 66;
+  optional SecretEncryptedMessage secretEncryptedMessage = 82;
 
   // Known to exist, contents not needed.
   message Ignored {}
@@ -277,6 +278,15 @@ message Message {
   message ReactionMessage {
     optional MessageKey key = 1;
     optional string text = 2;
+  }
+  message SecretEncryptedMessage {
+    optional MessageKey targetMessageKey = 1;
+    optional bytes encPayload = 2;
+    optional bytes encIv = 3;
+    optional SecretEncType secretEncType = 4;
+    enum SecretEncType {
+      MESSAGE_EDIT = 2;
+    }
   }
   message ProtocolMessage {
     optional MessageKey key = 1;
