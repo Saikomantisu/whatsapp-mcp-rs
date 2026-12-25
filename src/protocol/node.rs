@@ -13,7 +13,7 @@ pub struct Node {
 pub enum Content {
     #[default]
     Empty,
-    /// Sent as a dictionary token or packed string.
+    /// Sent as a dictionary token, packed, as an address or as plain bytes, whichever fits first.
     Text(String),
     Bytes(Vec<u8>),
     Nodes(Vec<Node>),

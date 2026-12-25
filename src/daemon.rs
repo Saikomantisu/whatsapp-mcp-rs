@@ -22,7 +22,7 @@ use tokio::{
     process::Command,
     signal::unix::{SignalKind, signal},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::sleep,
 };
 
 pub const IDLE: Duration = Duration::from_secs(5 * 60);
@@ -53,9 +53,7 @@ pub async fn daemon(
     let _ = fs::remove_file(&socket); // left behind by a crash
     let served = serve(&socket, &wa, idle).await;
     let _ = fs::remove_file(&socket);
-    if timeout(Duration::from_secs(5), wa.stop()).await.is_err() {
-        eprintln!("the connection did not close in time");
-    }
+    wa.stop().await;
     served
 }
 
@@ -134,7 +132,7 @@ pub mod tests {
     };
     use rmcp::{RoleClient, model::CallToolRequestParams, service::RunningService};
     use std::{env, os::unix::fs::PermissionsExt, path::PathBuf, sync::Mutex};
-    use tokio::process::Child;
+    use tokio::{process::Child, time::timeout};
 
     /// Not a test by itself. The others run it as a process of its own: a daemon with a fake connection.
     #[tokio::test]
@@ -226,7 +224,8 @@ pub mod tests {
         assert!(seen.contains("\"text\": \"hello\""), "{seen}");
         one.cancel().await.unwrap();
         sleep(Duration::from_millis(600)).await;
-        assert!(paths::socket(&dir).exists(), "must stay while a client is connected");
+        let status = call(&two, "status", serde_json::json!({})).await;
+        assert!(status.contains("\"connected\""), "must stay while a client is connected");
         two.cancel().await.unwrap();
         soon("the idle daemon to end", || !paths::socket(&dir).exists()).await;
     }

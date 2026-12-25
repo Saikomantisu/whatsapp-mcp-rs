@@ -7,7 +7,7 @@ use anyhow::{Result, bail, ensure};
 const HOSTED_DEVICE: u16 = 99;
 
 /// A person the server knows, with their other address and every linked device.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Person {
     /// The address that was asked for.
     pub jid: Jid,
@@ -76,17 +76,18 @@ pub fn number_reply(reply: &Node) -> Result<Option<Jid>> {
 /// Request: key bundles for these devices. The reply's `<list>` holds one `<user jid>` per device.
 pub fn bundles_query(devices: &[Jid]) -> Node {
     let users: Vec<_> = devices.iter().map(|jid| Node::new("user").attr("jid", jid)).collect();
-    request("encrypt").nodes([Node::new("key").nodes(users)])
+    request("encrypt", "get").nodes([Node::new("key").nodes(users)])
 }
 
-fn request(topic: &str) -> Node {
-    Node::new("iq").attr("to", SERVER).attr("type", "get").attr("xmlns", topic)
+/// A request to the server, still without an id.
+pub fn request(topic: &str, kind: &str) -> Node {
+    Node::new("iq").attr("to", SERVER).attr("type", kind).attr("xmlns", topic)
 }
 
 fn usync(context: &str, sid: &str, wanted: Vec<Node>, users: Vec<Node>) -> Node {
     let body = [Node::new("query").nodes(wanted), Node::new("list").nodes(users)];
     let usync = Node::new("usync").attr("context", context).attr("mode", "query").attr("sid", sid);
-    request("usync").nodes([usync.attr("last", "true").attr("index", "0").nodes(body)])
+    request("usync", "get").nodes([usync.attr("last", "true").attr("index", "0").nodes(body)])
 }
 
 /// The answers, one per person. An error that concerns everyone, such as too many requests, is in `<result>`.
@@ -107,13 +108,13 @@ fn failure(user: &Node) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::message::tests::{fixture, node, sorted},
+        super::{codec::tests::node, message::tests::sorted},
         *,
     };
     use serde_json::Value;
 
     fn devices() -> Value {
-        fixture(include_str!("../../tests/fixtures/devices.json"))
+        serde_json::from_str(include_str!("../../tests/fixtures/devices.json")).unwrap()
     }
     fn jids(json: &Value) -> Vec<Jid> {
         json.as_array().unwrap().iter().map(|jid| jid.as_str().unwrap().parse().unwrap()).collect()

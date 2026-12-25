@@ -5,11 +5,11 @@ use super::{
 };
 use crate::protocol::{
     SERVER,
-    devices::{number_query, number_reply},
+    devices::{number_query, number_reply, request},
     jid::Jid,
     keys::Device,
     message::{
-        Envelope, KEYS_FROM_ATTEMPT, MAX_ATTEMPTS, Payload, ack, handled, history_received, read_envelope,
+        Envelope, KEYS_FROM_ATTEMPT, MAX_ATTEMPTS, Payload, ack, handled, history_received, person, read_envelope,
         retry_request, unpad,
     },
     node::Node,
@@ -62,7 +62,6 @@ pub(super) enum Asked {
 }
 
 pub(super) struct Live {
-    pub open: bool,
     /// Sent as soon as the present event is handled.
     pub out: Vec<Node>,
     /// By id, with the time to stop waiting.
@@ -72,7 +71,7 @@ pub(super) struct Live {
     /// The code on screen, and the ones to show after it.
     code: Option<Vec<u8>>,
     codes: VecDeque<Vec<u8>>,
-    /// When the code on screen runs out, or when the server has taken too long to greet us.
+    /// When the code on screen runs out, or when the server has taken too long to greet or restart us.
     limit: Option<Instant>,
     /// Between the start and the end of the queue of missed messages.
     catching_up: bool,
@@ -84,7 +83,6 @@ impl Live {
     pub fn new() -> Self {
         let now = Instant::now();
         Self {
-            open: false,
             out: Vec::new(),
             waiting: HashMap::new(),
             prefix: rand::random(),
@@ -196,7 +194,7 @@ impl Client {
         match command {
             None | Some(Command::Stop) => return Err(End::Stop),
             Some(Command::Wake) => {}
-            Some(command) if !self.live.open => self.refuse(command),
+            Some(command) if self.state.borrow().connection != Connection::Open => self.refuse(command),
             Some(Command::Send(to, message, reply)) => self.send(&to, *message, reply),
             Some(Command::FindNumber(digits, reply)) => {
                 let query = number_query(&digits, &self.live.new_id());
@@ -217,13 +215,12 @@ impl Client {
             }
             self.next_code(NEXT_CODE)?;
         }
-        let late = self.live.waiting.iter().filter(|(_, (until, _))| *until <= now);
-        for id in late.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
-            match self.live.waiting.remove(&id) {
-                Some((_, Asked::PrekeysLater)) => self.count_prekeys(),
-                Some((_, Asked::PrekeyCount | Asked::PrekeyUpload)) => self.prekeys_later(),
-                Some((_, asked)) => fail(asked, "WhatsApp did not answer in time"),
-                None => {}
+        let late: Vec<_> = self.live.waiting.extract_if(|_, (until, _)| *until <= now).collect();
+        for (_, (_, asked)) in late {
+            match asked {
+                Asked::PrekeysLater => self.count_prekeys(),
+                Asked::PrekeyCount | Asked::PrekeyUpload => self.prekeys_later(),
+                asked => fail(asked, "WhatsApp did not answer in time"),
             }
         }
         match self.live.pulse.check(now, SystemTime::now()) {
@@ -398,7 +395,7 @@ impl Client {
         self.live.request(request("passive", "set").nodes([Node::new("active")]), ANSWER_LIMIT, Asked::Nothing);
         // As "available", we would silence the notifications on the user's phone.
         self.live.out.push(Node::new("presence").attr("type", "unavailable"));
-        (self.live.open, self.live.limit) = (true, None);
+        self.live.limit = None;
         self.state.send_modify(|state| (state.connection, state.detail) = (Connection::Open, None));
         Ok(())
     }
@@ -462,7 +459,7 @@ impl Client {
         let has = |tag| node.child(tag).is_some();
         match node.get("type") {
             // All of them, because we may know this person only by their other address.
-            Some("devices") => self.devices = DeviceLists::new(),
+            Some("devices") => self.devices = DeviceLists::default(),
             Some("encrypt") if node.get("from") == Some(SERVER) && has("count") => self.upload_prekeys()?,
             // The code on screen stops working. The same one with a new secret is good again.
             Some("companion_reg_refresh")
@@ -539,7 +536,7 @@ impl Client {
 
     /// Remembers that two addresses are one person. Anything but a phone number and a LID is ignored.
     pub(super) fn learn(&self, a: &Jid, b: &Jid) -> Result<()> {
-        let (a, b) = (a.bare(), b.bare());
+        let (a, b) = (person(a), person(b));
         let (phone, lid) = if a.is_lid() { (b, a) } else { (a, b) };
         if !phone.is_phone() || !lid.is_lid() {
             return Ok(());
@@ -563,11 +560,6 @@ fn fail(asked: Asked, why: &str) {
         }
         Asked::Nothing | Asked::PrekeyCount | Asked::PrekeyUpload | Asked::PrekeysLater | Asked::Again(_) => {}
     }
-}
-
-/// A request to the server, still without an id.
-fn request(topic: &str, kind: &str) -> Node {
-    Node::new("iq").attr("to", SERVER).attr("type", kind).attr("xmlns", topic)
 }
 
 fn result(iq: &Node) -> Node {

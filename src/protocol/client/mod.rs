@@ -10,10 +10,9 @@ use super::{
     jid::Jid,
     keys::{Device, Keys},
     message::Envelope,
-    node::Node,
     pairing,
     proto::Message,
-    socket::{self, Receiver, Sender},
+    socket::{self, Socket, Wire},
 };
 use anyhow::{Context, Result, anyhow};
 use futures_util::{FutureExt, future::BoxFuture};
@@ -102,8 +101,8 @@ fn launch(path: &Path, inbox: Arc<dyn Inbox>, network: impl Network) -> Result<H
         commands: received,
         attempt: 0,
         live: Live::new(),
-        devices: DeviceLists::new(),
-        sent: Recent::new(),
+        devices: DeviceLists::default(),
+        sent: Recent::default(),
         asked: Tally::default(),
         resent: Tally::default(),
         state,
@@ -118,32 +117,13 @@ trait Network: Send + Sync + 'static {
     fn connect(&self, device: Device) -> impl Future<Output = Result<Self::Wire>> + Send;
 }
 
-/// One open connection. `recv` may be cancelled. It returns None once the server has closed the connection.
-trait Wire: Send {
-    fn send(&mut self, node: &Node) -> impl Future<Output = Result<()>> + Send;
-    fn recv(&mut self) -> impl Future<Output = Result<Option<Node>>> + Send;
-    fn close(&mut self) -> impl Future<Output = ()> + Send;
-}
-
 struct WhatsApp;
 
 impl Network for WhatsApp {
-    type Wire = (Sender, Receiver);
+    type Wire = Socket;
     async fn connect(&self, device: Device) -> Result<Self::Wire> {
         let payload = device.me.as_ref().map_or_else(|| pairing::registration(&device), pairing::login);
         socket::connect(&device.noise, &payload, device.routing.as_deref()).await
-    }
-}
-
-impl Wire for (Sender, Receiver) {
-    async fn send(&mut self, node: &Node) -> Result<()> {
-        self.0.send(node).await
-    }
-    async fn recv(&mut self) -> Result<Option<Node>> {
-        self.1.recv().await
-    }
-    async fn close(&mut self) {
-        self.0.close().await;
     }
 }
 
@@ -280,7 +260,6 @@ impl Client {
         self.live = Live::new();
         let talk = AssertUnwindSafe(self.talk(&mut wire)).catch_unwind().await;
         let end = talk.unwrap_or_else(|_| End::Lost("something went wrong inside the connection".into()));
-        self.live.open = false;
         self.state.send_modify(|state| *state = State { detail: state.detail.take(), ..State::default() });
         self.drop_requests();
         if end == End::Stop {
@@ -344,7 +323,7 @@ impl Client {
         // The old file closes after the new one opened. SQLite sees that it was deleted, and spares the new side files.
         self.keys = Keys::open(&self.path)?;
         self.device = self.keys.device()?;
-        (self.devices, self.sent) = (DeviceLists::new(), Recent::new());
+        (self.devices, self.sent) = (DeviceLists::default(), Recent::default());
         Ok(())
     }
 }

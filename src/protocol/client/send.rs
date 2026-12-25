@@ -29,12 +29,10 @@ const TALLY: usize = 1000;
 const ASKED_AT_ONCE: usize = 32;
 
 /// Which devices people have, by the address that was asked for.
+#[derive(Default)]
 pub(super) struct DeviceLists(HashMap<Jid, (Instant, Vec<Jid>)>);
 
 impl DeviceLists {
-    pub fn new() -> Self {
-        Self(HashMap::new())
-    }
     fn get(&self, person: &Jid) -> Option<&Vec<Jid>> {
         self.0.get(person).filter(|(since, _)| since.elapsed() < LIST_AGE).map(|(_, devices)| devices)
     }
@@ -45,12 +43,10 @@ impl DeviceLists {
 }
 
 /// The last messages we sent. The app knows a message only once it has gone out, which may be too late.
+#[derive(Default)]
 pub(super) struct Recent(VecDeque<(String, Jid, Message)>);
 
 impl Recent {
-    pub fn new() -> Self {
-        Self(VecDeque::new())
-    }
     fn add(&mut self, id: &str, to: Jid, message: Message) {
         self.0.truncate(RECENT - 1);
         self.0.push_front((id.into(), to, message));
@@ -82,7 +78,7 @@ pub(super) struct Parcel {
     asked: Missing,
 }
 
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
+#[derive(PartialEq, PartialOrd)]
 enum Missing {
     Nothing,
     Devices,
@@ -223,7 +219,7 @@ impl Client {
         let Some((_, Asked::Delivery(reply))) = self.live.waiting.remove(id) else { return };
         let Some(code) = ack.get("error") else { return drop(reply.send(Ok(id.into()))) };
         // An outdated list of devices is a common reason.
-        self.devices = DeviceLists::new();
+        self.devices = DeviceLists::default();
         let code = code.parse::<u32>().unwrap_or_default();
         let hint = match code {
             463 => ", because this account may not write to this person at the moment. Trying again makes it worse",

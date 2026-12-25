@@ -1,7 +1,6 @@
 //! Turns a WhatsApp message body into something readable.
-use crate::protocol::proto::{ContextInfo, Message, message::PollCreationMessage};
+use crate::protocol::proto::{ContextInfo, Message};
 
-#[derive(Clone, Debug, PartialEq)]
 pub struct Described {
     pub kind: &'static str,
     pub text: String,
@@ -96,15 +95,11 @@ fn other(content: &Message) -> Option<(&'static str, String)> {
     } else if let Some(body) = &content.live_location_message {
         Some(("liveLocation", format!("[location] {}, {}", body.degrees_latitude(), body.degrees_longitude())))
     } else if let Some(body) = poll.into_iter().flatten().next() {
-        Some(("poll", describe_poll(body)))
+        let options: Vec<_> = body.options.iter().map(|option| option.option_name()).collect();
+        Some(("poll", format!("[poll] {}: {}", body.name(), options.join(" / "))))
     } else {
         // Reading skips the kinds we do not know, which leaves nothing. Say so, rather than hide that something came.
         let unknown = Message { message_context_info: None, ..content.clone() } == Message::default();
         unknown.then(|| ("unsupported", "[unsupported message]".into()))
     }
-}
-
-fn describe_poll(poll: &PollCreationMessage) -> String {
-    let options: Vec<_> = poll.options.iter().map(|option| option.option_name()).collect();
-    format!("[poll] {}: {}", poll.name(), options.join(" / "))
 }

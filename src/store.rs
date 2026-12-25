@@ -3,6 +3,7 @@ use crate::{
     describe::{content, describe},
     protocol::{
         jid::Jid,
+        keys::SETTINGS,
         proto::{
             Message, MessageKey, WebMessageInfo,
             message::{ProtocolMessage, ReactionMessage, protocol_message::Type},
@@ -21,9 +22,6 @@ use std::{collections::HashSet, ops::Not, path::Path};
 
 // The same tables as version 1, so that an existing messages.db keeps working.
 const SCHEMA: &str = "
-  PRAGMA journal_mode = WAL;
-  PRAGMA synchronous = FULL;
-  PRAGMA fullfsync = ON;
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
   CREATE TABLE IF NOT EXISTS lids (lid TEXT PRIMARY KEY, pn TEXT UNIQUE);
   CREATE TABLE IF NOT EXISTS contacts (jid TEXT PRIMARY KEY, name TEXT, notify TEXT);
@@ -32,12 +30,10 @@ const SCHEMA: &str = "
     chat TEXT, id TEXT, ts INTEGER, sender TEXT, from_me INTEGER, kind TEXT, text TEXT,
     reply_to TEXT, edited INTEGER DEFAULT 0, raw BLOB, PRIMARY KEY (chat, id));
   CREATE INDEX IF NOT EXISTS messages_ts ON messages (chat, ts);
-  CREATE INDEX IF NOT EXISTS messages_id ON messages (id);
   CREATE TABLE IF NOT EXISTS reactions (chat TEXT, id TEXT, sender TEXT, emoji TEXT, PRIMARY KEY (chat, id, sender));
 ";
 
 /// A message to store.
-#[derive(Clone, Copy)]
 pub struct Incoming<'a> {
     pub chat: &'a Jid,
     pub sender: &'a Jid,
@@ -138,8 +134,8 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
+        db.execute_batch(SETTINGS)?;
         db.execute_batch(SCHEMA)?;
-        db.set_prepared_statement_cache_capacity(64);
         Ok(Self { db })
     }
 
@@ -256,9 +252,6 @@ impl Store {
     /// Stores a message, or applies it when it is an edit, a delete or a reaction. Resent copies change nothing.
     pub fn message(&self, incoming: &Incoming<'_>) -> Result<()> {
         let chat = self.canon(incoming.chat)?;
-        if chat.is_broadcast() {
-            return Ok(());
-        }
         let me = if incoming.from_me { self.me()? } else { None };
         let sender = me.map_or_else(|| self.canon(incoming.sender), Ok)?;
         let content = content(incoming.message);
@@ -522,16 +515,6 @@ impl Store {
             raw.ok().and_then(|raw| raw.message).with_context(|| format!("Stored message {id} is damaged."))?;
         Ok(Original { sender, from_me, message })
     }
-
-    /// Group names come with a later milestone. Until then only tests, and data from version 1, have them.
-    #[cfg(test)]
-    pub fn name_group(&self, jid: &Jid, name: &str) -> Result<()> {
-        self.run(
-            "INSERT INTO chats (jid, name) VALUES (?1, ?2) ON CONFLICT (jid) DO UPDATE SET name = ?2",
-            params![jid, name],
-        )?;
-        Ok(())
-    }
 }
 
 /// The form in which `messages.raw` keeps a message, the same as in version 1.
@@ -545,7 +528,6 @@ fn raw(chat: &Jid, sender: &Jid, incoming: &Incoming<'_>) -> Vec<u8> {
         },
         message: Some(incoming.message.clone()),
         message_timestamp: Some(incoming.ts),
-        participant: None,
         push_name: incoming.push_name.map(Into::into),
     };
     info.encode_to_vec()
@@ -600,8 +582,7 @@ pub mod tests {
         Some(MessageKey { id: Some(id.into()), ..MessageKey::default() })
     }
     fn protocol(id: &str, kind: Option<i32>, edited: Option<Message>) -> Message {
-        let change =
-            ProtocolMessage { key: key(id), r#type: kind, edited_message: edited.map(Box::new), timestamp_ms: None };
+        let change = ProtocolMessage { key: key(id), r#type: kind, edited_message: edited.map(Box::new) };
         Message { protocol_message: Some(change.into()), ..Message::default() }
     }
     pub fn delete(id: &str) -> Message {
@@ -611,7 +592,7 @@ pub mod tests {
         protocol(id, Some(14), Some(text(new)))
     }
     pub fn reaction(id: &str, emoji: &str) -> Message {
-        let reaction = ReactionMessage { key: key(id), text: Some(emoji.into()), sender_timestamp_ms: None };
+        let reaction = ReactionMessage { key: key(id), text: Some(emoji.into()) };
         Message { reaction_message: Some(reaction), ..Message::default() }
     }
 
@@ -620,6 +601,12 @@ pub mod tests {
         let from_me = sender == "me";
         let (chat, sender) = (jid(chat), jid(if from_me { ME } else { sender }));
         store.message(&Incoming { chat: &chat, sender: &sender, from_me, id, ts, push_name: None, message }).unwrap();
+    }
+
+    /// Group names come with a later milestone. Until then only data from version 1 has them.
+    pub fn name_group(store: &Store, jid: &Jid, name: &str) {
+        let sql = "INSERT INTO chats (jid, name) VALUES (?1, ?2) ON CONFLICT (jid) DO UPDATE SET name = ?2";
+        store.run(sql, params![jid, name]).unwrap();
     }
 
     /// Two similar contacts and one message.
@@ -789,7 +776,6 @@ pub mod tests {
         assert_eq!(got[0].reply_to.as_deref(), Some("A"));
         let media: Vec<_> = got.iter().map(|m| m.media.as_deref()).collect();
         assert_eq!(media, [None, Some("audio"), Some("document"), None, None, Some("image"), None]);
-        arrive(&store, "S", ("status@broadcast", PN), 1000, &text("my day"));
         assert_eq!(store.count_messages().unwrap(), 8);
     }
 

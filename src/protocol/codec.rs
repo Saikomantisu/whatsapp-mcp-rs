@@ -323,7 +323,7 @@ impl<'a> Reader<'a> {
 
 /// `tests/fixtures/codec.json` was made with Baileys.
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use rand::{Rng, SeedableRng, rngs::StdRng};
     use serde_json::Value;
@@ -332,7 +332,7 @@ mod tests {
     static FIXTURE: LazyLock<Value> =
         LazyLock::new(|| serde_json::from_str(include_str!("../../tests/fixtures/codec.json")).unwrap());
 
-    fn unhex(hex: &Value) -> Vec<u8> {
+    pub fn unhex(hex: &Value) -> Vec<u8> {
         let digits = hex.as_str().unwrap().as_bytes().chunks(2);
         digits.map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
     }
@@ -341,7 +341,7 @@ mod tests {
         format!("{:x}", Sha256::digest(bytes))
     }
 
-    fn node(json: &Value) -> Node {
+    pub fn node(json: &Value) -> Node {
         let mut node = Node::new(json["tag"].as_str().unwrap());
         for (key, value) in json["attrs"].as_object().into_iter().flatten() {
             node = node.attr(key, value.as_str().unwrap());
@@ -406,9 +406,10 @@ mod tests {
         let deep_lists = [vec![0], [LIST_8, 2, 5, LIST_8, 1].repeat(1 << 20)].concat();
         let deep_jids = [vec![0, LIST_8, 1], vec![JID_PAIR; 1 << 20]].concat();
         let empty_tag = vec![0, LIST_8, 1, LIST_EMPTY];
-        for bad in [vec![], vec![0], vec![0, 0], vec![0, 5], vec![2, 1, 2], empty_tag, bomb, deep_lists, deep_jids] {
+        for bad in [vec![], vec![0], vec![0, 0], vec![0, 5], vec![2, 1, 2], empty_tag, deep_lists, deep_jids] {
             assert!(decode(&bad).is_err());
         }
+        assert_eq!(decode(&bomb).unwrap_err().to_string(), "compressed frame is too large");
         let nest = |levels| (1..levels).fold(Node::new("a"), |inner, _| Node::new("a").nodes([inner]));
         assert!(decode(&encode(&nest(MAX_DEPTH))).is_ok());
         assert!(decode(&encode(&nest(MAX_DEPTH + 1))).is_err());

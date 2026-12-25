@@ -25,7 +25,7 @@ use tokio::time::{sleep, timeout};
 const PATIENCE: Duration = Duration::from_secs(10);
 const HOW: &str = "On the phone: WhatsApp > Settings > Linked devices > Link a device, then scan this QR. It changes about every 20 seconds.";
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Status {
     Connected { account: Option<String>, chats: i64, messages: i64 },
@@ -39,8 +39,7 @@ pub struct Sent {
 }
 
 /// The store, shared by the tools and the connection that fills it.
-#[derive(Clone)]
-struct Shared(Arc<Mutex<Store>>);
+struct Shared(Mutex<Store>);
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Store> {
@@ -60,11 +59,6 @@ impl Inbox for Shared {
         let Envelope { from_me, id, ts, .. } = envelope;
         let Some(chat) = &envelope.one_to_one() else { return Ok(()) };
         let (sender, store) = (&person(&envelope.sender), self.lock());
-        for (known, other) in [(chat, &envelope.chat_alt), (sender, &envelope.sender_alt)] {
-            if let Some(other) = other {
-                store.learn(known, other)?;
-            }
-        }
         let push_name = envelope.push_name.as_deref();
         store.message(&Incoming { chat, sender, from_me: *from_me, id, ts: *ts, push_name, message })
     }
@@ -74,7 +68,7 @@ impl Inbox for Shared {
 }
 
 pub struct WhatsApp {
-    store: Shared,
+    store: Arc<Shared>,
     link: Arc<dyn Link>,
     dir: PathBuf,
 }
@@ -104,8 +98,8 @@ impl WhatsApp {
         store: Store,
         connect: impl FnOnce(&Path, Arc<dyn Inbox>) -> Result<Arc<dyn Link>>,
     ) -> Result<Arc<Self>> {
-        let store = Shared(Arc::new(Mutex::new(store)));
-        let link = connect(&dir.join("keys.db"), Arc::new(store.clone()))?;
+        let store = Arc::new(Shared(Mutex::new(store)));
+        let link = connect(&dir.join("keys.db"), store.clone())?;
         Ok(Arc::new(Self { store, link, dir: dir.into() }))
     }
     pub async fn stop(&self) {
@@ -131,18 +125,16 @@ impl WhatsApp {
         }
         until(|| self.open() || self.qr().is_some()).await;
         let state = self.link.state();
-        let qr = state.qr.filter(|_| state.connection != Connection::Open);
-        self.save_qr(qr.as_deref())?;
+        self.save_qr(state.qr.as_deref())?;
         if state.connection == Connection::Open {
             let store = self.store();
             let account = store.me()?.map(|me| store.phone(&me)).transpose()?.flatten();
             return Ok(Status::Connected { account, chats: store.count_chats()?, messages: store.count_messages()? });
         }
-        if qr.is_some() {
+        if state.qr.is_some() {
             return Ok(Status::NeedsLogin { how: HOW, qr_image: self.dir.join("qr.png") });
         }
-        let fallback = if state.connection == Connection::Offline { "disconnected" } else { "connecting" };
-        Ok(Status::Offline { detail: state.detail.unwrap_or_else(|| fallback.into()) })
+        Ok(Status::Offline { detail: state.detail.unwrap_or_else(|| "connecting".into()) })
     }
 
     /// Keeps the current QR code on disk: the picture for people, the text for `whatsapp-mcp login`.
@@ -293,7 +285,7 @@ pub mod tests {
     use super::*;
     use crate::{
         protocol::client::State,
-        store::tests::{BOSS, GROUP, LID, PN, arrive, jid, reply, seeded, text},
+        store::tests::{BOSS, GROUP, LID, PN, arrive, jid, name_group, reply, seeded, text},
     };
     use futures_util::future::{BoxFuture, FutureExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -353,7 +345,6 @@ pub mod tests {
             sender_alt: None,
             push_name: Some(push_name.into()),
             ts: 1001,
-            offline: false,
             payloads: vec![],
         }
     }
@@ -385,15 +376,15 @@ pub mod tests {
         assert!(refused.contains(PN) && refused.contains(BOSS) && !refused.contains("Work"), "{refused}");
 
         // The same digits without the country code belong to someone else.
-        for local in ["9000000001", "90000 00009"] {
+        for (local, why) in [("9000000001", "not one exact match"), ("90000 00009", "country code")] {
             let refused = refusal(wa.send(local, "x", None)).await;
-            assert!(refused.contains("not one exact match") || refused.contains("country code"), "{refused}");
+            assert!(refused.contains(why), "{refused}");
         }
         assert_eq!(wa.resolve("9000000001", false).await.unwrap(), jid(PN));
         assert_eq!(wa.resolve("+9000000001", false).await.unwrap(), jid("9000000001@s.whatsapp.net"));
 
-        wa.store().name_group(&jid(GROUP), "Team").unwrap();
-        assert!(refusal(wa.send("Team", "x", None)).await.contains("group"));
+        name_group(&wa.store(), &jid(GROUP), "Team");
+        assert!(refusal(wa.send("Team", "x", None)).await.contains("Team is a group."));
         assert!(link.sent.lock().unwrap().is_empty());
 
         assert_eq!(wa.send(BOSS, "by jid", None).await.unwrap().jid, jid(BOSS));
@@ -417,15 +408,14 @@ pub mod tests {
         assert_eq!(inbox.sent_before(&jid(PN), "B"), None);
 
         arrive(&wa.store(), "Z", (BOSS, BOSS), 1, &text("x"));
-        assert!(refusal(wa.send("Priya", "yes", Some("Z"))).await.contains("in that chat"));
+        assert!(refusal(wa.send("Priya", "yes", Some("Z"))).await.contains("No message with id Z in that chat."));
     }
 
     #[tokio::test]
     async fn arriving_messages_connect_both_addresses_of_a_person() {
         let (_dir, wa, _, inbox) = app(seeded(), ONLINE);
-        let other = Some(jid(PN));
-        let from_lid = Envelope { chat_alt: other.clone(), sender_alt: other, ..envelope("B", LID, "P") };
-        inbox.message(&from_lid, &text("second")).unwrap();
+        inbox.same_person(&jid(LID), &jid(PN)).unwrap();
+        inbox.message(&envelope("B", LID, "P"), &text("second")).unwrap();
         assert_eq!(wa.resolve("Priya", true).await.unwrap(), jid(LID));
         assert_eq!(wa.store().count_chats().unwrap(), 1);
         inbox.linked(&jid("447000000000:2@s.whatsapp.net"), None).unwrap();

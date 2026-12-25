@@ -65,6 +65,7 @@ Then ask for something, for example:
 - A phone number with `+` and the country code. This also works for people you have never written to.
 - A phone number without `+`, if it is the full number of someone you already have a chat with.
 - A jid, which is WhatsApp's internal address. `find_contact` returns it.
+- `Me`, for your own chat, or the exact name of a contact that version 1 of this program saved in the same folder.
 
 A name that starts with `~` was chosen by that person and does not prove who they are. If you ask Claude to write to such a name, the tool returns the matching people, and Claude has to ask you which one you mean.
 
@@ -93,7 +94,7 @@ Read `~/.whatsapp-mcp/daemon.log` first. It is emptied each time the background 
 | `WhatsApp refuses this account (403)` | Open WhatsApp on the phone. It says why. |
 | `WhatsApp no longer accepts this version (405)` | Raise `WEB_VERSION` in `src/protocol/mod.rs` to the current WhatsApp Web version and build again. |
 | `another program took over this linked device (440)` | Stop any other program that uses a copy of `~/.whatsapp-mcp`. |
-| `WhatsApp daemon did not start`, and the log says `path must be shorter than SUN_LEN` | Set `WHATSAPP_MCP_DIR` to a shorter path. macOS allows about 100 characters. |
+| `WhatsApp daemon did not start`, and the log says `path must be shorter than SUN_LEN` | Set `WHATSAPP_MCP_DIR` to a shorter path. macOS allows 90 characters. |
 
 To unlink, remove the device on the phone under Linked devices. Then stop the background process and delete the stored messages and keys:
 

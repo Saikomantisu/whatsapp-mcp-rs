@@ -2,7 +2,7 @@
 use anyhow::{Error, bail};
 use std::{fmt, str::FromStr};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Jid {
     pub user: String,
     pub server: String,
@@ -30,10 +30,6 @@ impl Jid {
     }
     pub fn is_group(&self) -> bool {
         self.server == "g.us"
-    }
-    /// Status posts and channels: not chats.
-    pub fn is_broadcast(&self) -> bool {
-        self.server == "broadcast" || self.server == "newsletter"
     }
 }
 

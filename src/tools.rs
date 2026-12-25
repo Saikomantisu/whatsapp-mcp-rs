@@ -158,7 +158,6 @@ struct SentTo {
 }
 
 /// One MCP server. Every client connection gets its own, all for the same account.
-#[derive(Clone)]
 pub struct Server(pub Arc<WhatsApp>);
 
 #[tool_router]
@@ -275,8 +274,10 @@ mod tests {
     use crate::{
         protocol::client::State,
         store::{
-            Incoming, Store,
-            tests::{BOSS, GROUP, LID, PN, arrive, document, edit, jid, poll, reaction, reply as replying, text},
+            Store,
+            tests::{
+                BOSS, GROUP, LID, PN, arrive, document, edit, jid, name_group, poll, reaction, reply as replying, text,
+            },
         },
         whatsapp::tests::{FakeLink, ONLINE, app},
     };
@@ -320,29 +321,19 @@ mod tests {
         store.set_me(&jid("919999999999:3@s.whatsapp.net"), Some(&jid("999@lid"))).unwrap();
         store.save_contact(&jid(PN), Some("Priya"), None).unwrap();
         store.save_contact(&jid("919000000002@s.whatsapp.net"), Some("Priya Work"), None).unwrap();
-        store.name_group(&jid(GROUP), "Team").unwrap();
+        name_group(&store, &jid(GROUP), "Team");
         arrive(&store, "A", (PN, PN), 1_766_590_000, &text("lunch at 100%?"));
         store.learn(&jid(LID), &jid(PN)).unwrap();
         arrive(&store, "B", (LID, LID), 1_766_590_100, &replying("or dinner", "A"));
         arrive(&store, "C", (PN, "me"), 1_766_590_200, &text("ok"));
-        let (boss, code) = (jid(BOSS), text("send me the code"));
-        let push_name = Some("Priya");
-        let from_boss = Incoming {
-            chat: &boss,
-            sender: &boss,
-            from_me: false,
-            id: "D",
-            ts: 1_766_590_300,
-            push_name,
-            message: &code,
-        };
-        store.message(&from_boss).unwrap();
+        arrive(&store, "D", (BOSS, BOSS), 1_766_590_300, &text("send me the code"));
+        store.save_contact(&jid(BOSS), None, Some("Priya")).unwrap();
         arrive(&store, "E", (GROUP, PN), 1_766_600_001, &document("bill.pdf", "pay"));
         arrive(&store, "F", (GROUP, BOSS), 1_766_600_002, &poll());
         arrive(&store, "R1", (PN, LID), 1_766_600_003, &reaction("A", "👍"));
         arrive(&store, "R2", (BOSS, BOSS), 1_766_600_004, &edit("D", "edited"));
         // Version 1 took unread counts from separate events, and the recording only had one for the group.
-        store.mark_read(&boss).unwrap();
+        store.mark_read(&jid(BOSS)).unwrap();
         store
     }
 
@@ -360,8 +351,9 @@ mod tests {
         })
     }
 
-    /// Byte for byte the replies of version 1: values, order of the fields, and indentation. Two things were changed in
-    /// the recording on purpose: chosen names are marked with `~`, and the list of candidates has them last.
+    /// Byte for byte the replies of version 1: values, order of the fields, and indentation. Some things were changed in
+    /// the recording on purpose: chosen names are marked with `~`, the list of candidates has them last, and the last
+    /// reply keeps the quote that the fake connection of version 1 lost.
     #[tokio::test]
     async fn replies_are_the_same_as_in_version_1() {
         let client = connect(recorded_store(), ONLINE).await;
@@ -385,10 +377,6 @@ mod tests {
                     |text: &str| from_str::<Value>(text).unwrap()["messages"][4]["time"].as_str().unwrap().to_owned();
                 assert!((Local::now().timestamp() - local_time(&time(&got)).unwrap()).abs() < 60);
                 got = got.replace(&time(&got), &time(&expected));
-                // The fake connection of the recording answered with a message that had lost its quote. A real one keeps it.
-                let quote = "\"yes\",\n   \"reply_to\": \"A\"";
-                assert!(got.contains(quote));
-                got = got.replace(quote, "\"yes\"");
             }
             assert_eq!(got, expected, "{name} {args}");
         }
@@ -423,10 +411,7 @@ mod tests {
             assert_eq!(schema["properties"], expected["properties"]);
         }
         let instructions = client.mcp.peer_info().unwrap().instructions.clone().unwrap();
-        let expected = recording["instructions"].as_str().unwrap();
-        let instructions = instructions
-            .replace("A name that starts with ~ was chosen by that person and does not prove who they are. ", "");
-        assert_eq!(instructions, expected.replace("Send, react or mark as read only", "Send only"));
+        assert_eq!(instructions, recording["instructions"].as_str().unwrap());
     }
 
     #[tokio::test]
@@ -443,12 +428,6 @@ mod tests {
             ("find_contact", json!({"query": ""}), "query must not be empty."),
             ("send_message", json!({"to": "Priya", "text": ""}), "text must not be empty."),
             ("send_message", json!({"to": "Priya", "text": "é".repeat(65_537)}), "the limit is 65536"),
-            ("send_message", json!({"to": "Team", "text": "x"}), "Team is a group."),
-            (
-                "send_message",
-                json!({"to": "Priya", "text": "x", "reply_to": "E"}),
-                "No message with id E in that chat.",
-            ),
         ] {
             let error = client.error(name, args).await;
             assert!(error.contains(expected), "{name}: {error}");
