@@ -1,7 +1,7 @@
 //! The MCP tools.
 use crate::{
     store::{ChatRow, MessageRow, Search},
-    whatsapp::{WhatsApp, picture},
+    whatsapp::{WhatsApp, not_shown, picture},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -193,9 +193,13 @@ impl Server {
     async fn find_contact(&self, Parameters(args): Parameters<FindContact>) -> Reply {
         filled("query", &args.query)?;
         self.0.fresh().await?;
-        let found = self.0.store().find(&args.query)?.into_iter().take(30);
-        let contacts = found.map(|one| Contact { jid: one.jid.to_string(), name: one.name, phone: one.phone });
-        reply(&contacts.collect::<Vec<_>>())
+        let found = self.0.store().find(&args.query)?;
+        let more = not_shown(found.len(), 30);
+        let contacts = found.into_iter().take(30);
+        let contacts = contacts.map(|one| Contact { jid: one.jid.to_string(), name: one.name, phone: one.phone });
+        let mut content = vec![json(&contacts.collect::<Vec<_>>())?];
+        content.extend(more.map(ContentBlock::text));
+        Ok(CallToolResult::success(content))
     }
 
     #[tool(
@@ -453,6 +457,29 @@ mod tests {
         );
         assert_eq!(BASE64_STANDARD.decode(reply["content"][1]["data"].as_str().unwrap()).unwrap(), on_disk);
         assert!(client.error("list_chats", json!({})).await.contains("not linked yet"));
+    }
+
+    #[tokio::test]
+    async fn a_list_that_is_cut_off_says_so() {
+        let client = connect(recorded_store(), ONLINE).await;
+        let add = |n: u32| {
+            let person = jid(&format!("4470000001{n:02}@s.whatsapp.net"));
+            client.wa.store().save_contact(&person, Some(&format!("Sam {n}")), None).unwrap();
+        };
+        (1..=10).for_each(add);
+        let send = || client.error("send_message", json!({"to": "Sam", "text": "x"}));
+        let refused = send().await;
+        assert!(refused.matches("\n- ").count() == 10 && !refused.contains("more"), "{refused}");
+        (11..=30).for_each(add);
+        let refused = send().await;
+        assert!(refused.ends_with("\n20 more not shown. A longer name or number narrows it down."), "{refused}");
+
+        let find = || async { client.call("find_contact", &json!({"query": "sam"})).await["content"].clone() };
+        assert_eq!(find().await.as_array().unwrap().len(), 1);
+        add(31);
+        let found = find().await;
+        assert_eq!(from_str::<Vec<Value>>(found[0]["text"].as_str().unwrap()).unwrap().len(), 30);
+        assert_eq!(found[1]["text"], "1 more not shown. A longer name or number narrows it down.");
     }
 
     #[tokio::test]

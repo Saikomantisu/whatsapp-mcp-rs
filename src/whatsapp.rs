@@ -83,6 +83,12 @@ async fn until(done: impl Fn() -> bool) {
     let _ = timeout(PATIENCE, waiting).await;
 }
 
+/// What to add to a list of people that stops at `limit`.
+pub fn not_shown(found: usize, limit: usize) -> Option<String> {
+    let more = found.checked_sub(limit).filter(|more| *more > 0)?;
+    Some(format!("{more} more not shown. A longer name or number narrows it down."))
+}
+
 /// A QR code as a PNG picture.
 pub fn picture(qr: &str) -> Result<Vec<u8>> {
     let mut png = Cursor::new(Vec::new());
@@ -224,7 +230,7 @@ impl WhatsApp {
         }
         // The name comes last and in quotes, so that a chosen one cannot look like another line of the list.
         let line = |one: &Found| format!("- {} {} {:?}", one.jid, one.phone.as_deref().unwrap_or_default(), one.name);
-        let list: Vec<_> = found.iter().take(10).map(line).collect();
+        let list: Vec<_> = found.iter().take(10).map(line).chain(not_shown(found.len(), 10)).collect();
         bail!("\"{who}\" is not one exact match. Ask the user which one, then pass its jid:\n{}", list.join("\n"))
     }
 
