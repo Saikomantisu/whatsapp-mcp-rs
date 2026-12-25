@@ -18,7 +18,9 @@ use anyhow::{Context, Result};
 use chrono::{Local, TimeZone};
 use prost::Message as _;
 use rusqlite::{
-    Connection, OptionalExtension, Params, Row, ToSql, params, params_from_iter,
+    Connection, OptionalExtension, Params, Row, ToSql,
+    functions::FunctionFlags,
+    params, params_from_iter,
     types::{Assign, FromSql, FromSqlError, FromSqlResult, Value, ValueRef},
 };
 use serde::Serialize;
@@ -140,6 +142,11 @@ impl Store {
         let db = Connection::open(path)?;
         db.execute_batch(SETTINGS)?;
         db.execute_batch(SCHEMA)?;
+        // SQLite itself ignores case only for A to Z.
+        db.create_scalar_function("contains_upper", 2, FunctionFlags::SQLITE_UTF8, |args| {
+            let (text, query) = (args.get_raw(0).as_str_or_null()?, args.get_raw(1).as_str()?);
+            Ok(text.is_some_and(|text| text.to_uppercase().contains(query)))
+        })?;
         Ok(Self { db })
     }
 
@@ -510,11 +517,10 @@ impl Store {
             filter += " AND ts < ?";
             args.push(before.into());
         }
-        // shortcut: LIKE scans the table, switch to an FTS5 index if search gets slow (roughly 1M+ messages)
+        // shortcut: this reads the whole table, switch to an FTS5 index if search gets slow (roughly 1M+ messages)
         if let Some(query) = search.query {
-            filter += r" AND text LIKE ? ESCAPE '\'";
-            let literal = query.replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_");
-            args.push(format!("%{literal}%").into());
+            filter += " AND contains_upper(text, ?)";
+            args.push(query.to_uppercase().into());
         }
         args.push(search.limit.into());
         let sql = format!(
@@ -982,6 +988,20 @@ pub mod tests {
         let count =
             |query| store.messages(&Search { query: Some(query), limit: 5, ..Search::default() }).unwrap().len();
         assert_eq!((count("100%"), count("LUNCH"), count("1%0"), count("l_nch"), count("\\")), (1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn search_ignores_case_in_every_language() {
+        let store = seeded();
+        for (id, body) in [("B", "Привет, как дела?"), ("C", "Déjà VU À NOËL"), ("D", "ΟΔΟΣ 5"), ("E", "Hauptstraße 9")] {
+            arrive(&store, id, (PN, PN), 1001, &text(body));
+        }
+        let found = |query| {
+            let found = store.messages(&Search { query: Some(query), limit: 5, ..Search::default() }).unwrap();
+            found.into_iter().map(|message| message.id).collect::<String>()
+        };
+        let queries = ["привет", "ПРИВЕТ", "Как", "déjà vu à noël", "οδος", "HAUPTSTRASSE", "пока"];
+        assert_eq!(queries.map(found), ["B", "B", "B", "C", "D", "E", ""]);
     }
 
     #[test]
