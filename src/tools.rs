@@ -244,9 +244,10 @@ impl Server {
         ensure_short(&args.text)?;
         let sent = self.0.send(&args.to, &args.text, args.reply_to.as_deref()).await?;
         let store = self.0.store();
+        // It did go out: a failure here would make the model send it twice.
         reply(&SentTo {
-            sent_to: store.name(&sent.jid)?,
-            phone: store.phone(&sent.jid)?,
+            sent_to: store.name(&sent.jid).unwrap_or_else(|_| sent.jid.to_string()),
+            phone: store.phone(&sent.jid).unwrap_or_default(),
             jid: sent.jid.to_string(),
             id: sent.id,
         })
@@ -470,5 +471,17 @@ mod tests {
         assert_eq!(local_time("2026-12-24"), Some(expected - 18 * 3600));
         assert_eq!(local_time("2025-12-24T15:26:40Z"), Some(1_766_590_000));
         assert_eq!((local_time("nope"), local_time("2026-13-01")), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_sent_message_is_never_reported_as_failed() {
+        let file = tempfile::tempdir().unwrap();
+        let path = file.path().join("messages.db");
+        let client = connect(Store::open(&path).unwrap(), ONLINE).await;
+        rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE contacts; DROP TABLE lids").unwrap();
+        let reply = client.call("send_message", &json!({"to": LID, "text": "x"})).await;
+        assert_eq!(client.link.sent.lock().unwrap().len(), 1, "{reply}");
+        let reply: Value = from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reply, json!({"sent_to": LID, "jid": LID, "id": "S2"}));
     }
 }
