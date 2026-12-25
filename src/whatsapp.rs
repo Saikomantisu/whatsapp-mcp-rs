@@ -274,6 +274,8 @@ impl WhatsApp {
             // It did go out: reporting a failure would make the model send it twice.
             eprintln!("could not store a sent message: {error:#}");
         }
+        // Sending can bring up the person's LID, and their name is under that one then.
+        let jid = store.canon(&jid).unwrap_or(jid);
         unconfirmed.map_or(Ok(Sent { jid, id }), |error| Err(anyhow!(error)))
     }
 
@@ -322,6 +324,8 @@ pub mod tests {
         pub woken: AtomicUsize,
         /// What the next message fails with.
         pub failure: Mutex<Option<Error>>,
+        /// Happens in the middle of the next send.
+        pub meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Link for FakeLink {
@@ -332,6 +336,9 @@ pub mod tests {
             self.woken.fetch_add(1, Ordering::Relaxed);
         }
         fn send(&self, to: Jid, message: Message) -> BoxFuture<'_, Result<String>> {
+            if let Some(happens) = self.meanwhile.lock().unwrap().take() {
+                happens();
+            }
             let mut sent = self.sent.lock().unwrap();
             sent.push((to, message));
             let id = format!("S{}", sent.len() + 1); // counts from S2, like the recording of version 1
@@ -434,6 +441,14 @@ pub mod tests {
         inbox.message(&envelope("C", PN, "P"), &recorded("timers", "setToOff")).unwrap();
         wa.send("Priya", "hi", None).await.unwrap();
         assert_eq!(sent(), text("hi"), "the timer was turned off");
+    }
+
+    #[tokio::test]
+    async fn a_person_whose_lid_comes_up_while_sending_is_still_named() {
+        let (_dir, wa, link, inbox) = app(seeded(), ONLINE);
+        *link.meanwhile.lock().unwrap() = Some(Box::new(move || inbox.same_person(&jid(LID), &jid(PN)).unwrap()));
+        let sent = wa.send("Priya", "hi", None).await.unwrap();
+        assert_eq!((&sent.jid, &*wa.store().name(&sent.jid).unwrap()), (&jid(LID), "Priya"));
     }
 
     #[tokio::test]
