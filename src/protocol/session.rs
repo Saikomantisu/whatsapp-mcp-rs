@@ -2,6 +2,7 @@
 use super::{
     jid::Jid,
     keys::{Device, Keys, rng},
+    message::person,
     node::Node,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -124,6 +125,8 @@ impl Keys {
         let (from, to) = (from.bare().to_string(), to.bare().to_string());
         self.tx(|| {
             self.db.execute("UPDATE OR IGNORE session SET name = ?2 WHERE name = ?1", [&from, &to])?;
+            // What is left must not go to the next owner of the number.
+            self.db.execute("DELETE FROM session WHERE name = ?1", [&from])?;
             self.db.execute("INSERT OR REPLACE INTO person VALUES (?1, ?2)", [&from, &to])?;
             Ok(())
         })
@@ -132,15 +135,15 @@ impl Keys {
     /// The LID of a phone-number address, once `move_sessions` was told. Without device part.
     pub fn lid(&self, phone: &Jid) -> Result<Option<Jid>> {
         let mut query = self.db.prepare_cached("SELECT lid FROM person WHERE phone = ?")?;
-        let lid = query.query_row([phone.bare().to_string()], |row| row.get::<_, String>(0)).optional()?;
+        let lid = query.query_row([person(phone).to_string()], |row| row.get::<_, String>(0)).optional()?;
         lid.map(|lid| lid.parse()).transpose()
     }
 
     /// The only place that decides which session belongs to an address: the one of the LID if we know it, because the
     /// other side has one session per device, whichever address the server names. The server is part of the name,
-    /// because a phone number and a LID can have the same digits.
+    /// because a phone number and a LID can have the same digits. A device hosted by Meta has a number no other has.
     fn address(&self, jid: &Jid) -> Result<ProtocolAddress> {
-        let name = self.lid(jid)?.unwrap_or_else(|| jid.bare()).to_string();
+        let name = self.lid(jid)?.unwrap_or_else(|| person(jid)).to_string();
         Ok(ProtocolAddress::new(name, DeviceId::from(u32::from(jid.device))))
     }
 
@@ -663,6 +666,50 @@ mod tests {
         p.alice.move_sessions(&phone, &lid).unwrap();
         let (kind, bytes) = p.alice.encrypt(&phone, b"to bob").unwrap();
         assert_eq!(p.at_bob(&(kind, bytes)).unwrap(), b"to bob");
+    }
+
+    /// A business hosted by Meta can be named by four addresses, and all of them are the same device.
+    #[test]
+    fn a_hosted_device_has_one_session_under_every_address() {
+        let p = pair();
+        let (by_phone, by_lid) = (jid("222:99@hosted"), jid("555:99@hosted.lid"));
+        p.alice.start_session(&by_phone, &user_node(&p.bob)).unwrap();
+        p.alice.move_sessions(&jid("222@s.whatsapp.net"), &jid("555@lid")).unwrap();
+        p.at_bob(&p.alice.encrypt(&by_phone, b"hi").unwrap()).unwrap();
+        let (kind, bytes) = p.bob_says("hello");
+        assert_eq!(p.alice.decrypt(&by_lid, kind, &bytes).unwrap(), b"hello");
+        assert!(p.alice.has_session(&by_phone).unwrap());
+    }
+
+    /// Earlier versions kept these sessions under the hosted address.
+    #[test]
+    fn old_sessions_of_hosted_devices_still_work() {
+        let p = pair();
+        let (known, new, lid) = (jid("333:99@hosted"), jid("444:99@hosted"), jid("666:99@hosted.lid"));
+        p.alice.move_sessions(&jid("333@s.whatsapp.net"), &jid("777@lid")).unwrap();
+        for (now, before) in [("777@lid", &known), ("444@s.whatsapp.net", &new), ("666@lid", &lid)] {
+            p.alice.start_session(before, &user_node(&p.bob)).unwrap();
+            let rename = "UPDATE session SET name = ?2 WHERE name = ?1 AND device = 99";
+            assert_eq!(p.alice.db.execute(rename, [now, &before.bare().to_string()]).unwrap(), 1);
+            assert!(!p.alice.has_session(before).unwrap());
+        }
+        let alice = open(&p.folders[0]);
+        for address in [known, new, lid, jid("777:99@hosted.lid")] {
+            assert!(alice.has_session(&address).unwrap(), "{address}");
+        }
+    }
+
+    #[test]
+    fn the_next_owner_of_a_number_does_not_get_a_left_over_session() {
+        let p = pair();
+        let (phone, old, new) = (jid("444@s.whatsapp.net"), jid("555@lid"), jid("666@lid"));
+        for address in [&phone, &old] {
+            p.alice.start_session(address, &user_node(&p.bob)).unwrap();
+        }
+        p.alice.move_sessions(&phone, &old).unwrap();
+        p.alice.move_sessions(&phone, &new).unwrap();
+        assert!(!p.alice.has_session(&new).unwrap());
+        assert!(p.alice.has_session(&old).unwrap());
     }
 
     #[test]
