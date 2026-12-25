@@ -15,6 +15,7 @@ use super::{
     socket::{self, Socket, Wire},
 };
 use anyhow::{Context, Result, anyhow};
+use chrono::Local;
 use futures_util::{FutureExt, future::BoxFuture};
 use live::Live;
 use send::{DeviceLists, Recent, Tally};
@@ -39,6 +40,7 @@ use tokio::{
 const STOP_LIMIT: Duration = Duration::from_secs(3);
 /// Between two attempts to connect, before jitter.
 const LONGEST_PAUSE: Duration = Duration::from_secs(24);
+const ON_THE_PHONE: &str = "open WhatsApp on the phone to see why";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Connection {
@@ -206,6 +208,8 @@ enum End {
     LoggedOut,
     /// Trying again cannot help until someone asks for it.
     GiveUp(String),
+    /// Trying again could make it worse until this much time has passed, no matter who asks.
+    Banned(Duration),
     Lost(String),
 }
 
@@ -245,18 +249,25 @@ struct Client {
 impl Client {
     async fn run(mut self, network: impl Network) {
         loop {
-            let pause = match self.connection(&network).await {
+            let end = self.connection(&network).await;
+            let can_wake = !matches!(end, End::Banned(_));
+            let pause = match end {
                 End::Stop => return,
                 End::Restart if self.attempt == 0 => Some(Duration::ZERO),
                 End::Restart => self.offline("WhatsApp asked for a new connection again", Some(pause(self.attempt))),
                 End::LoggedOut => self.start_over(),
                 End::GiveUp(detail) => self.offline(&detail, None),
+                End::Banned(left) => {
+                    let end = (Local::now() + left).format("%Y-%m-%d %H:%M");
+                    let detail = format!("WhatsApp banned this account until {end} (402), {ON_THE_PHONE}");
+                    self.offline(&detail, Some(left))
+                }
                 End::Lost(detail) => self.offline(&detail, Some(pause(self.attempt))),
             };
             self.attempt = self.attempt.saturating_add(1);
             let waited = match pause {
                 Some(pause) if pause.is_zero() => continue,
-                Some(pause) => self.meanwhile(sleep(pause), true).await,
+                Some(pause) => self.meanwhile(sleep(pause), can_wake).await,
                 None => self.meanwhile(pending(), true).await,
             };
             if waited == Err(End::Stop) {

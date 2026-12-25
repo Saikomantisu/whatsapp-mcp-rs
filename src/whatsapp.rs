@@ -159,7 +159,9 @@ impl WhatsApp {
             Status::NeedsLogin { .. } => {
                 bail!("WhatsApp is not linked yet. Call the status tool and have the user scan the QR code.")
             }
-            Status::Offline { detail } => bail!("WhatsApp is not connected ({detail}). Try again shortly."),
+            Status::Offline { detail } => {
+                bail!("WhatsApp is not connected ({detail}). Unless that says otherwise, try again shortly.")
+            }
         }
     }
 

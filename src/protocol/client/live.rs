@@ -1,6 +1,6 @@
 //! One connection, from the handshake to its end: login, linking, and answering everything that arrives.
 use super::{
-    Client, Command, Connection, End, Reply, Unconfirmed, Wire, note,
+    Client, Command, Connection, End, ON_THE_PHONE, Reply, Unconfirmed, Wire, note,
     send::{Again, DeviceLists, Parcel},
 };
 use crate::protocol::{
@@ -402,21 +402,26 @@ impl Client {
 
     fn ended(&self, node: &Node) -> End {
         let code = |name| node.get(name).and_then(|code| code.parse::<u32>().ok()).unwrap_or_default();
-        let code = match node.child("conflict") {
+        let reason = match node.child("conflict") {
             Some(conflict) if conflict.get("type") == Some("replaced") => 440,
             Some(_) => 401,
             None if node.tag == "failure" => code("reason"),
             None => code("code"),
         };
-        self.end(code)
+        match code("expire") {
+            left @ 1.. if reason == 402 => End::Banned(Duration::from_secs(left.into())),
+            _ => self.end(reason),
+        }
     }
 
     fn end(&self, code: u32) -> End {
         End::GiveUp(match code {
             515 => return End::Restart,
             401 | 516 if self.device.me.is_some() => return End::LoggedOut,
-            403 => "WhatsApp refuses this account (403), open WhatsApp on the phone to see why".into(),
+            402 => format!("WhatsApp banned this account for a while (402), {ON_THE_PHONE}"),
+            403 => format!("WhatsApp refuses this account (403), {ON_THE_PHONE}"),
             405 => "WhatsApp no longer accepts this version (405), whatsapp-mcp needs an update".into(),
+            406 => format!("WhatsApp banned this account (406), {ON_THE_PHONE}"),
             411 => "WhatsApp says this account cannot have linked devices (411)".into(),
             440 => "another program took over this linked device (440)".into(),
             code => return End::Lost(format!("WhatsApp ended the connection ({code})")),

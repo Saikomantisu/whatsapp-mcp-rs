@@ -91,6 +91,8 @@ Read `~/.whatsapp-mcp/daemon.log` first. It is emptied each time the background 
 | Message | What to do |
 | --- | --- |
 | `WhatsApp is not linked yet` | Run `whatsapp-mcp login` and scan the QR code. |
+| `WhatsApp banned this account until ... (402)` | Open WhatsApp on the phone. It says why. The program logs in again when the ban ends. |
+| `WhatsApp banned this account (406)` | Open WhatsApp on the phone. It says why. |
 | `WhatsApp refuses this account (403)` | Open WhatsApp on the phone. It says why. |
 | `WhatsApp no longer accepts this version (405)` | Raise `WEB_VERSION` in `src/protocol/mod.rs` to the current WhatsApp Web version and build again. |
 | `another program took over this linked device (440)` | Stop any other program that uses a copy of `~/.whatsapp-mcp`. |

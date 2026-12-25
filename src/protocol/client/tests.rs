@@ -990,7 +990,8 @@ async fn each_end_has_its_own_consequence() {
     let failure = |reason| node("failure", &[("reason", reason)]);
     let replaced = Node::new("stream:error").nodes([node("conflict", &[("type", "replaced")])]);
     let downgrade = Node::new("ib").nodes([Node::new("downgrade_webclient")]);
-    for (end, code) in [(failure("403"), 403), (failure("405"), 405), (downgrade, 411), (replaced, 440)] {
+    let refused = ["402", "403", "405", "406"].map(|code| (failure(code), code));
+    for (end, code) in refused.into_iter().chain([(downgrade, "411"), (replaced, "440")]) {
         let mut world = World::new(true);
         world.connection().await.send(end);
         let state = world.until(|state| state.connection == Connection::Offline).await;
@@ -1027,6 +1028,24 @@ async fn each_end_has_its_own_consequence() {
     assert!(start.elapsed().as_secs_f64() < 0.1);
     world.connection().await;
     assert!((30..45).contains(&silent.since.elapsed().as_secs()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn waits_until_a_ban_is_over() {
+    let mut world = World::new(true);
+    let server = world.connection().await;
+    let start = Instant::now();
+    server.send(node("failure", &[("reason", "402"), ("code", "101"), ("expire", "7200")]));
+    world.until(|state| state.connection == Connection::Offline).await;
+    // Every use of a tool wakes the client, and each login during a ban could make it worse.
+    world.link.wake();
+    world.no_connection().await;
+    world.link.wake();
+    assert!(why(world.say("x").await).contains("not connected to WhatsApp (WhatsApp banned this account until"));
+    sleep(Duration::from_secs(3500)).await;
+    world.connection().await.welcome(800).await;
+    assert_eq!(start.elapsed().as_secs(), 7200);
+    world.until(|state| state.connection == Connection::Open).await;
 }
 
 #[tokio::test(start_paused = true)]
