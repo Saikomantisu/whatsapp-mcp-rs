@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use chrono::{DateTime, Local, NaiveDateTime};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeDelta};
 use rmcp::{
     ServerHandler,
     handler::server::wrapper::Parameters,
@@ -55,15 +55,25 @@ fn filled(name: &str, text: &str) -> Result<()> {
 }
 /// Seconds since 1970 for a local time such as `2026-12-24 18:00:00`, with or without the time of day.
 fn local_time(text: &str) -> Option<i64> {
-    if let Ok(time) = DateTime::parse_from_rfc3339(text) {
+    let text = text.trim();
+    let with_zone = DateTime::parse_from_rfc3339(text).or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M%#z"));
+    if let Ok(time) = with_zone {
         return Some(time.timestamp());
     }
-    let spaced = text.trim().replace('T', " ");
+    let spaced = text.replace('T', " ");
     let read = |text: &str, format| NaiveDateTime::parse_from_str(text, format).ok();
     let time = read(&spaced, "%Y-%m-%d %H:%M:%S%.f")
         .or_else(|| read(&spaced, "%Y-%m-%d %H:%M"))
-        .or_else(|| read(&format!("{spaced} 00:00"), "%Y-%m-%d %H:%M"))?;
-    Some(time.and_local_timezone(Local).earliest()?.timestamp())
+        .or_else(|| read(&format!("{spaced} 00:00"), "%Y-%m-%d %H:%M"))
+        .filter(|time| time.year() >= 1000)?; // 26-12-24 is not the year 26
+    // When clocks go back an hour comes twice. The second one leaves nothing out.
+    let last = |time: NaiveDateTime| {
+        let found = time.and_local_timezone(Local);
+        found.earliest().max(found.latest())
+    };
+    // When they go forward an hour is missing. Clocks showed the next one instead.
+    let found = last(time).or_else(|| last(time.checked_add_signed(TimeDelta::hours(1))?))?;
+    Some(found.timestamp())
 }
 
 fn twenty() -> i64 {
@@ -532,7 +542,21 @@ mod tests {
         }
         assert_eq!(local_time("2026-12-24"), Some(expected - 18 * 3600));
         assert_eq!(local_time("2025-12-24T15:26:40Z"), Some(1_766_590_000));
-        assert_eq!((local_time("nope"), local_time("2026-13-01")), (None, None));
+        for same in ["2026-12-24T10:00Z", "2026-12-24T12:00+02:00", "2026-12-24T10:00:00+00:00"] {
+            assert_eq!(local_time(same), Some(1_798_106_400), "{same}");
+        }
+        for bad in ["nope", "2026-13-01", "26-12-24", "24-12-2026", ""] {
+            assert_eq!(local_time(bad), None, "{bad}");
+        }
+    }
+
+    /// Where clocks change, one of these hours does not exist and one comes twice.
+    #[test]
+    fn every_hour_of_the_year_can_be_read() {
+        let start = NaiveDateTime::parse_from_str("2026-01-01 00:30:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let hours = (0..365 * 24).map(|hour| (start + TimeDelta::hours(hour)).to_string());
+        let read: Vec<_> = hours.map(|hour| local_time(&hour).ok_or(hour)).collect::<Result<_, _>>().unwrap();
+        assert!(read.is_sorted());
     }
 
     #[tokio::test]
