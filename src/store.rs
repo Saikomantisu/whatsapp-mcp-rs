@@ -26,8 +26,8 @@ use rusqlite::{
 use serde::Serialize;
 use std::{collections::HashSet, ops::Not, path::Path};
 
-// The same tables as version 1, so that an existing messages.db keeps working. Only `timers` is new: how long messages
-// stay in a chat, and since when that is so.
+// The same tables as version 1, so that an existing messages.db keeps working. Two are new: `timers`, how long messages
+// stay in a chat and since when that is so, and `reacted`, when somebody last changed their reaction to a message.
 const SCHEMA: &str = "
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
   CREATE TABLE IF NOT EXISTS lids (lid TEXT PRIMARY KEY, pn TEXT UNIQUE);
@@ -39,6 +39,7 @@ const SCHEMA: &str = "
   CREATE INDEX IF NOT EXISTS messages_ts ON messages (chat, ts);
   CREATE TABLE IF NOT EXISTS reactions (chat TEXT, id TEXT, sender TEXT, emoji TEXT, PRIMARY KEY (chat, id, sender));
   CREATE TABLE IF NOT EXISTS timers (chat TEXT PRIMARY KEY, seconds INTEGER, since INTEGER);
+  CREATE TABLE IF NOT EXISTS reacted (chat TEXT, id TEXT, sender TEXT, ts INTEGER, PRIMARY KEY (chat, id, sender));
 ";
 
 /// A message to store.
@@ -188,7 +189,7 @@ impl Store {
             // Someone who got a new number keeps their LID, and is still the same account.
             let same_lid = self.me()?.is_some_and(|me| me.is_lid() && lid.is_some_and(|lid| lid.bare() == me));
             if self.my_number()?.is_some_and(|old| old != phone) && !same_lid {
-                for table in ["lids", "contacts", "chats", "messages", "reactions", "timers"] {
+                for table in ["lids", "contacts", "chats", "messages", "reactions", "timers", "reacted"] {
                     self.run(&format!("DELETE FROM {table}"), [])?;
                 }
             }
@@ -225,9 +226,11 @@ impl Store {
             self.run("UPDATE OR IGNORE messages SET chat = ?1 WHERE chat = ?2", both)?;
             self.run("DELETE FROM messages WHERE chat = ?", [&phone])?;
             self.run("UPDATE messages SET sender = ?1 WHERE sender = ?2", both)?;
-            self.run("UPDATE OR IGNORE reactions SET chat = ?1 WHERE chat = ?2", both)?;
-            self.run("UPDATE OR IGNORE reactions SET sender = ?1 WHERE sender = ?2", both)?;
-            self.run("DELETE FROM reactions WHERE chat = ?1 OR sender = ?1", [&phone])?;
+            for table in ["reactions", "reacted"] {
+                self.run(&format!("UPDATE OR IGNORE {table} SET chat = ?1 WHERE chat = ?2"), both)?;
+                self.run(&format!("UPDATE OR IGNORE {table} SET sender = ?1 WHERE sender = ?2"), both)?;
+                self.run(&format!("DELETE FROM {table} WHERE chat = ?1 OR sender = ?1"), [&phone])?;
+            }
             self.run(
                 "INSERT INTO chats SELECT ?1, name, ts, unread, archived FROM chats WHERE jid = ?2 ON CONFLICT (jid) DO UPDATE SET
                 name = COALESCE(excluded.name, name), ts = MAX(ts, excluded.ts), unread = unread + excluded.unread, archived = excluded.archived",
@@ -281,7 +284,7 @@ impl Store {
             let changed = if let Some(change) = opened.as_ref().or(content.protocol_message.as_deref()) {
                 self.change(&chat, &sender, incoming, change)?
             } else if let Some(reaction) = &content.reaction_message {
-                self.react(&chat, &sender, reaction)?
+                self.react(&chat, &sender, incoming.ts, reaction)?
             } else {
                 self.insert(&chat, &sender, incoming)?
             };
@@ -435,11 +438,20 @@ impl Store {
         }
     }
 
-    fn react(&self, chat: &Jid, sender: &Jid, reaction: &ReactionMessage) -> Result<bool> {
+    /// The message can still be on its way, so the reaction is kept without it as well.
+    fn react(&self, chat: &Jid, sender: &Jid, ts: u64, reaction: &ReactionMessage) -> Result<bool> {
         let Some(id) = reaction.key.as_ref().and_then(|key| key.id.as_deref()) else { return Ok(false) };
         // The text is shown next to names, so it must not be able to pass for one.
         let odd = |c: char| c.is_ascii_alphabetic() || c.is_whitespace() || c == ',';
         if reaction.text().chars().count() > 16 || reaction.text().contains(odd) {
+            return Ok(false);
+        }
+        let newest = self.run(
+            "INSERT INTO reacted VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET ts = excluded.ts
+            WHERE excluded.ts >= ts",
+            params![chat, id, sender, i64::try_from(ts).unwrap_or(0)],
+        )? > 0;
+        if !newest {
             return Ok(false);
         }
         let changed = match reaction.text() {
@@ -447,8 +459,8 @@ impl Store {
                 self.run("DELETE FROM reactions WHERE chat = ? AND id = ? AND sender = ?", params![chat, id, sender])?
             }
             emoji => self.run(
-                "INSERT OR REPLACE INTO reactions SELECT chat, id, ?, ? FROM messages WHERE chat = ? AND id = ?",
-                params![sender, emoji, chat, id],
+                "INSERT OR REPLACE INTO reactions VALUES (?, ?, ?, ?)",
+                params![chat, id, sender, emoji],
             )?,
         };
         Ok(changed > 0)
@@ -923,6 +935,26 @@ pub mod tests {
         arrive(&store, "M", (PN, "me"), 1010, &text("mine"));
         arrive(&store, "E5", (PN, "me"), 1005, &edit("M", "my edit"));
         assert_eq!(texts(&store, PN), ["at four", "my edit"]);
+    }
+
+    #[test]
+    fn reactions_in_the_wrong_order_end_up_right() {
+        let store = seeded();
+        let reactions = |chat| read(&store, chat).pop().unwrap().reactions;
+        arrive(&store, "1", (PN, "me"), 1002, &reaction("N", "🎉")); // before its message
+        arrive(&store, "N", (PN, PN), 1001, &text("we got the flat!"));
+        assert_eq!(reactions(PN).unwrap(), "🎉 Me");
+        for (ts, emoji) in [(1005, "👍"), (1004, "👎"), (1004, "")] {
+            arrive(&store, "2", (PN, PN), ts, &reaction("N", emoji));
+            assert_eq!(reactions(PN).unwrap(), "👍 Priya, 🎉 Me", "{ts} {emoji}");
+        }
+        arrive(&store, "3", (PN, PN), 1007, &reaction("N", ""));
+        arrive(&store, "4", (PN, PN), 1006, &reaction("N", "👎"));
+        store.learn(&jid(LID), &jid(PN)).unwrap();
+        arrive(&store, "5", (LID, LID), 1006, &reaction("N", "👎"));
+        assert_eq!(reactions(LID).unwrap(), "🎉 Me");
+        arrive(&store, "6", (LID, LID), 1007, &reaction("N", "❤️")); // in the same second
+        assert_eq!(reactions(LID).unwrap(), "❤️ Priya, 🎉 Me");
     }
 
     #[test]
