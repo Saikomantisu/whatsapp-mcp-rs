@@ -801,6 +801,24 @@ async fn writes_to_ourselves() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn news_about_devices_does_not_fail_a_send_under_way() {
+    let (world, mut server) = World::online().await;
+    world.sends(&mut server, "99@lid", "note to self").await; // from now on we know our own devices, but not Ann's
+    let serve = async {
+        for question in ["usync", "key"] {
+            let asked = server.next().await;
+            assert!(asked.child(question).is_some(), "{asked:?}");
+            let news = node("notification", &[("id", question), ("from", "777@lid"), ("type", "devices")]);
+            server.answer_to(news).await;
+            server.send(world.look_up(&asked).unwrap());
+        }
+        let message = world.serve(&mut server).await;
+        server.send(accepted(&message));
+    };
+    join!(world.say("x"), serve).0.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_send_says_what_happened() {
     let (mut world, mut server) = World::online().await;
     assert!(why(world.link.send(jid("1-2@g.us"), text("x")).await).contains("not sent: it can only go to one"));

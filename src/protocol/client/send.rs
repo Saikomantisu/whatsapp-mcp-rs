@@ -161,10 +161,10 @@ impl Client {
         let mut people = vec![to.clone(), me.as_ref().context("our own address is unknown")?.bare()];
         people.dedup();
 
-        let unknown: Vec<_> = people.iter().filter(|person| self.devices.get(person).is_none()).cloned().collect();
-        if !unknown.is_empty() {
-            ensure!(*asked < Missing::Devices, "WhatsApp could not look up the devices it should go to");
-            return Ok(Step::Ask(Missing::Devices, devices_query(&unknown, &self.live.new_id())));
+        if people.iter().any(|person| self.devices.get(person).is_none()) {
+            ensure!(*asked != Missing::Devices, "WhatsApp could not look up the devices it should go to");
+            // Everyone, because the lists we have may be cleared before the answer comes.
+            return Ok(Step::Ask(Missing::Devices, devices_query(&people, &self.live.new_id())));
         }
         let this = self.device.me.as_ref().map(|me| me.device);
         let mine = |device: &Jid| is_me(device, &self.device);
