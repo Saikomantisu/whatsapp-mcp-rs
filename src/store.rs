@@ -382,11 +382,15 @@ impl Store {
         Ok(open_edit(sealed, &secret, &author))
     }
 
+    fn kept(&self, sql: &str, args: impl Params) -> Result<Option<WebMessageInfo>> {
+        let raw = self.one::<Option<Vec<u8>>>(sql, args)?.flatten();
+        Ok(raw.and_then(|raw| WebMessageInfo::decode(&*raw).ok()))
+    }
+
     /// What later edits of a message are encrypted with. Only for the one who wrote it.
     fn secret(&self, chat: &Jid, id: &str, sender: &Jid) -> Result<Option<Vec<u8>>> {
         let sql = "SELECT raw FROM messages WHERE chat = ? AND id = ? AND sender = ?";
-        let raw = self.one::<Option<Vec<u8>>>(sql, params![chat, id, sender])?.flatten();
-        let message = raw.and_then(|raw| WebMessageInfo::decode(&*raw).ok()?.message);
+        let message = self.kept(sql, params![chat, id, sender])?.and_then(|kept| kept.message);
         let secret = |message: &Message| message.message_context_info.as_ref()?.message_secret.clone();
         Ok(message.and_then(|message| secret(&message).or_else(|| secret(content(&message)))))
     }
@@ -409,6 +413,12 @@ impl Store {
         } else if change.r#type == Some(Type::MessageEdit as i32) {
             let Some(mut message) = change.edited_message.as_deref().cloned() else { return Ok(false) };
             let Some(info) = describe(&message) else { return Ok(false) };
+            // An edit we could not read at first comes again, maybe after a newer one.
+            let last = "SELECT raw FROM messages WHERE chat = ? AND id = ? AND sender = ? AND edited";
+            let last = self.kept(last, params![chat, id, sender])?;
+            if last.is_some_and(|last| last.message_timestamp() > incoming.ts) {
+                return Ok(false);
+            }
             // The next edit is encrypted with the secret of the original as well.
             if let Some(secret) = self.secret(chat, id, sender)? {
                 message.message_context_info.get_or_insert_default().message_secret = Some(secret);
@@ -898,6 +908,21 @@ pub mod tests {
         arrive(&store, "F", (GROUP, BOSS), 1005, &delete("P"));
         arrive(&store, "P", (GROUP, PN), 1006, &text("hello all"));
         assert_eq!(texts(&store, GROUP), ["hello all"]);
+    }
+
+    #[test]
+    fn an_older_edit_that_arrives_late_changes_nothing() {
+        let store = seeded();
+        arrive(&store, "E3", (PN, PN), 1003, &edit("A", "at three"));
+        arrive(&store, "E2", (PN, PN), 1002, &edit("A", "at two"));
+        assert_eq!(texts(&store, PN), ["at three"]);
+        assert_eq!(store.original("A", &jid(PN)).unwrap().message, text("at three"));
+        arrive(&store, "E4", (PN, PN), 1003, &edit("A", "at four")); // in the same second
+        assert_eq!(texts(&store, PN), ["at four"]);
+        // Our own clock may be ahead of the server. That does not make the first edit an old one.
+        arrive(&store, "M", (PN, "me"), 1010, &text("mine"));
+        arrive(&store, "E5", (PN, "me"), 1005, &edit("M", "my edit"));
+        assert_eq!(texts(&store, PN), ["at four", "my edit"]);
     }
 
     #[test]
