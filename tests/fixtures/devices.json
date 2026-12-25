@@ -1,0 +1,454 @@
+{
+ "people": [
+  "15550002222@s.whatsapp.net",
+  "900000000009@lid"
+ ],
+ "devicesQuery": {
+  "tag": "iq",
+  "attrs": {
+   "to": "@s.whatsapp.net",
+   "type": "get",
+   "xmlns": "usync"
+  },
+  "content": [
+   {
+    "tag": "usync",
+    "attrs": {
+     "context": "message",
+     "mode": "query",
+     "sid": "S1",
+     "last": "true",
+     "index": "0"
+    },
+    "content": [
+     {
+      "tag": "query",
+      "attrs": {},
+      "content": [
+       {
+        "tag": "devices",
+        "attrs": {
+         "version": "2"
+        }
+       },
+       {
+        "tag": "lid",
+        "attrs": {}
+       }
+      ]
+     },
+     {
+      "tag": "list",
+      "attrs": {},
+      "content": [
+       {
+        "tag": "user",
+        "attrs": {
+         "jid": "15550002222@s.whatsapp.net"
+        }
+       },
+       {
+        "tag": "user",
+        "attrs": {
+         "jid": "900000000009@lid"
+        }
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "numberQuery": {
+  "tag": "iq",
+  "attrs": {
+   "to": "@s.whatsapp.net",
+   "type": "get",
+   "xmlns": "usync"
+  },
+  "content": [
+   {
+    "tag": "usync",
+    "attrs": {
+     "context": "interactive",
+     "mode": "query",
+     "sid": "S1",
+     "last": "true",
+     "index": "0"
+    },
+    "content": [
+     {
+      "tag": "query",
+      "attrs": {},
+      "content": [
+       {
+        "tag": "contact",
+        "attrs": {}
+       }
+      ]
+     },
+     {
+      "tag": "list",
+      "attrs": {},
+      "content": [
+       {
+        "tag": "user",
+        "attrs": {},
+        "content": [
+         {
+          "tag": "contact",
+          "attrs": {},
+          "content": "+15550002222"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "reply": {
+  "tag": "iq",
+  "attrs": {
+   "type": "result",
+   "from": "s.whatsapp.net",
+   "id": "1"
+  },
+  "content": [
+   {
+    "tag": "usync",
+    "attrs": {
+     "context": "message",
+     "index": "0",
+     "last": "true",
+     "mode": "query",
+     "sid": "s"
+    },
+    "content": [
+     {
+      "tag": "result",
+      "attrs": {},
+      "content": [
+       {
+        "tag": "devices",
+        "attrs": {}
+       },
+       {
+        "tag": "lid",
+        "attrs": {}
+       }
+      ]
+     },
+     {
+      "tag": "list",
+      "attrs": {},
+      "content": [
+       {
+        "tag": "user",
+        "attrs": {
+         "jid": "15550002222@s.whatsapp.net"
+        },
+        "content": [
+         {
+          "tag": "devices",
+          "attrs": {},
+          "content": [
+           {
+            "tag": "device-list",
+            "attrs": {},
+            "content": [
+             {
+              "tag": "device",
+              "attrs": {
+               "id": "0"
+              }
+             },
+             {
+              "tag": "device",
+              "attrs": {
+               "id": "3",
+               "key-index": "2"
+              }
+             },
+             {
+              "tag": "device",
+              "attrs": {
+               "id": "8"
+              }
+             },
+             {
+              "tag": "device",
+              "attrs": {
+               "id": "99",
+               "key-index": "5",
+               "is_hosted": "true"
+              }
+             }
+            ]
+           },
+           {
+            "tag": "key-index-list",
+            "attrs": {
+             "ts": "1700000000"
+            }
+           }
+          ]
+         },
+         {
+          "tag": "lid",
+          "attrs": {
+           "val": "900000000002@lid"
+          }
+         }
+        ]
+       },
+       {
+        "tag": "user",
+        "attrs": {
+         "jid": "900000000009@lid"
+        },
+        "content": [
+         {
+          "tag": "devices",
+          "attrs": {},
+          "content": [
+           {
+            "tag": "device-list",
+            "attrs": {},
+            "content": [
+             {
+              "tag": "device",
+              "attrs": {
+               "id": "0"
+              }
+             },
+             {
+              "tag": "device",
+              "attrs": {
+               "id": "99",
+               "key-index": "1"
+              }
+             }
+            ]
+           },
+           {
+            "tag": "key-index-list",
+            "attrs": {
+             "ts": "1700000000"
+            }
+           }
+          ]
+         },
+         {
+          "tag": "lid",
+          "attrs": {
+           "val": "900000000009@lid"
+          }
+         }
+        ]
+       },
+       {
+        "tag": "user",
+        "attrs": {
+         "jid": "15550004444@s.whatsapp.net"
+        },
+        "content": [
+         {
+          "tag": "devices",
+          "attrs": {}
+         }
+        ]
+       },
+       {
+        "tag": "user",
+        "attrs": {
+         "jid": "15550005555@s.whatsapp.net"
+        }
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "lids": [
+  "900000000002@lid",
+  "900000000009@lid",
+  null,
+  null
+ ],
+ "found": [
+  "15550002222@s.whatsapp.net",
+  "15550002222:3@s.whatsapp.net",
+  "15550002222:99@hosted",
+  "900000000009@lid",
+  "900000000009:99@hosted.lid"
+ ],
+ "numbers": [
+  {
+   "reply": {
+    "tag": "iq",
+    "attrs": {
+     "type": "result",
+     "from": "s.whatsapp.net",
+     "id": "1"
+    },
+    "content": [
+     {
+      "tag": "usync",
+      "attrs": {
+       "context": "message",
+       "index": "0",
+       "last": "true",
+       "mode": "query",
+       "sid": "s"
+      },
+      "content": [
+       {
+        "tag": "result",
+        "attrs": {},
+        "content": [
+         {
+          "tag": "devices",
+          "attrs": {}
+         },
+         {
+          "tag": "lid",
+          "attrs": {}
+         }
+        ]
+       },
+       {
+        "tag": "list",
+        "attrs": {},
+        "content": [
+         {
+          "tag": "user",
+          "attrs": {
+           "jid": "15550002222@s.whatsapp.net"
+          },
+          "content": [
+           {
+            "tag": "contact",
+            "attrs": {
+             "type": "in"
+            },
+            "content": "+15550002222"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "jid": "15550002222@s.whatsapp.net"
+  },
+  {
+   "reply": {
+    "tag": "iq",
+    "attrs": {
+     "type": "result",
+     "from": "s.whatsapp.net",
+     "id": "1"
+    },
+    "content": [
+     {
+      "tag": "usync",
+      "attrs": {
+       "context": "message",
+       "index": "0",
+       "last": "true",
+       "mode": "query",
+       "sid": "s"
+      },
+      "content": [
+       {
+        "tag": "result",
+        "attrs": {},
+        "content": [
+         {
+          "tag": "devices",
+          "attrs": {}
+         },
+         {
+          "tag": "lid",
+          "attrs": {}
+         }
+        ]
+       },
+       {
+        "tag": "list",
+        "attrs": {},
+        "content": [
+         {
+          "tag": "user",
+          "attrs": {
+           "jid": "15550002222@s.whatsapp.net"
+          },
+          "content": [
+           {
+            "tag": "contact",
+            "attrs": {
+             "type": "out"
+            },
+            "content": "+15550002222"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "jid": null
+  },
+  {
+   "reply": {
+    "tag": "iq",
+    "attrs": {
+     "type": "result",
+     "from": "s.whatsapp.net",
+     "id": "1"
+    },
+    "content": [
+     {
+      "tag": "usync",
+      "attrs": {
+       "context": "message",
+       "index": "0",
+       "last": "true",
+       "mode": "query",
+       "sid": "s"
+      },
+      "content": [
+       {
+        "tag": "result",
+        "attrs": {},
+        "content": [
+         {
+          "tag": "devices",
+          "attrs": {}
+         },
+         {
+          "tag": "lid",
+          "attrs": {}
+         }
+        ]
+       },
+       {
+        "tag": "list",
+        "attrs": {},
+        "content": []
+       }
+      ]
+     }
+    ]
+   },
+   "jid": null
+  }
+ ]
+}

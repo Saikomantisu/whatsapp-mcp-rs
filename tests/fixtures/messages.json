@@ -1,0 +1,655 @@
+{
+ "me": "15550001111:7@s.whatsapp.net",
+ "lid": "900000000001:7@lid",
+ "to": "15550002222@s.whatsapp.net",
+ "unpad": [
+  {
+   "padded": "0a0568656c6c6f01",
+   "message": "0a0568656c6c6f"
+  },
+  {
+   "padded": "0a0568656c6c6f10101010101010101010101010101010",
+   "message": "0a0568656c6c6f"
+  },
+  {
+   "padded": "32260a0268698a011f0a0141121a313535353030303232323240732e77686174736170702e6e657407070707070707",
+   "message": "32260a0268698a011f0a0141121a313535353030303232323240732e77686174736170702e6e6574"
+  },
+  {
+   "padded": "fa01250a1a313535353030303232323240732e77686174736170702e6e657412070a0568656c6c6f04040404",
+   "message": "0a0568656c6c6f"
+  },
+  {
+   "padded": "fa01250a1a313535353030303232323240732e77686174736170702e6e657412070a0568656c6c6f9a022410021a20090909090909090909090909090909090909090909090909090909090909090904040404",
+   "message": "0a0568656c6c6f9a022410021a200909090909090909090909090909090909090909090909090909090909090909"
+  },
+  {
+   "padded": "fa014a0a1a313535353030303232323240732e77686174736170702e6e6574122c0a0568656c6c6f9a02221a2001010101010101010101010101010101010101010101010101010101010101019a022410021a20090909090909090909090909090909090909090909090909090909090909090904040404",
+   "message": "0a0568656c6c6f9a022410021a200101010101010101010101010101010101010101010101010101010101010101"
+  },
+  {
+   "padded": "fa011c0a1a313535353030303232323240732e77686174736170702e6e657404040404",
+   "message": "fa011c0a1a313535353030303232323240732e77686174736170702e6e6574"
+  },
+  {
+   "padded": "0505050505",
+   "message": ""
+  },
+  {
+   "padded": "",
+   "message": null
+  },
+  {
+   "padded": "0a0141ff",
+   "message": null
+  },
+  {
+   "padded": "0a7f4101",
+   "message": null
+  }
+ ],
+ "deviceSent": [
+  {
+   "message": "0a0568656c6c6f",
+   "ours": "fa01250a1a313535353030303232323240732e77686174736170702e6e657412070a0568656c6c6f"
+  },
+  {
+   "message": "0a0568656c6c6f9a02221a200909090909090909090909090909090909090909090909090909090909090909",
+   "ours": "fa014a0a1a313535353030303232323240732e77686174736170702e6e6574122c0a0568656c6c6f9a02221a2009090909090909090909090909090909090909090909090909090909090909099a02221a200909090909090909090909090909090909090909090909090909090909090909"
+  }
+ ],
+ "envelopes": [
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "15550002222:3@s.whatsapp.net",
+     "notify": "Ann",
+     "sender_lid": "900000000002@lid"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "15550002222:3@s.whatsapp.net",
+     "class": "message",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "15550002222@s.whatsapp.net",
+    "sender": "15550002222:3@s.whatsapp.net",
+    "from_me": false,
+    "sender_alt": "900000000002@lid",
+    "push_name": "Ann",
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "900000000002:3@lid",
+     "sender_pn": "15550002222@s.whatsapp.net",
+     "addressing_mode": "lid",
+     "offline": "3"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "900000000002:3@lid",
+     "class": "message",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "900000000002@lid",
+    "sender": "900000000002:3@lid",
+    "from_me": false,
+    "sender_alt": "15550002222@s.whatsapp.net",
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "15550001111@s.whatsapp.net",
+     "recipient": "15550002222@s.whatsapp.net",
+     "peer_recipient_lid": "900000000002@lid"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "15550001111@s.whatsapp.net",
+     "class": "message",
+     "recipient": "15550002222@s.whatsapp.net",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "15550002222@s.whatsapp.net",
+    "sender": "15550001111@s.whatsapp.net",
+    "from_me": true,
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "900000000001:2@lid",
+     "recipient": "900000000002@lid",
+     "peer_recipient_pn": "15550002222@s.whatsapp.net"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "900000000001:2@lid",
+     "class": "message",
+     "recipient": "900000000002@lid",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "900000000002@lid",
+    "sender": "900000000001:2@lid",
+    "from_me": true,
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "15550001111@s.whatsapp.net",
+     "category": "peer"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "15550001111@s.whatsapp.net",
+     "class": "message",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "15550001111@s.whatsapp.net",
+    "sender": "15550001111@s.whatsapp.net",
+    "from_me": true,
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "123-456@g.us",
+     "participant": "900000000002:3@lid",
+     "participant_pn": "15550002222@s.whatsapp.net",
+     "addressing_mode": "lid"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "123-456@g.us",
+     "class": "message",
+     "participant": "900000000002:3@lid",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "123-456@g.us",
+    "sender": "900000000002:3@lid",
+    "from_me": false,
+    "sender_alt": "15550002222@s.whatsapp.net",
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "123-456@g.us",
+     "participant": "15550001111@s.whatsapp.net"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "123-456@g.us",
+     "class": "message",
+     "participant": "15550001111@s.whatsapp.net",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "123-456@g.us",
+    "sender": "15550001111@s.whatsapp.net",
+    "from_me": true,
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "status@broadcast",
+     "participant": "15550002222:3@s.whatsapp.net"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "status@broadcast",
+     "class": "message",
+     "participant": "15550002222:3@s.whatsapp.net",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "status@broadcast",
+    "sender": "15550002222:3@s.whatsapp.net",
+    "from_me": false,
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "status",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "status@broadcast",
+     "participant": "15550002222:3@s.whatsapp.net"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "status@broadcast",
+     "class": "status",
+     "participant": "15550002222:3@s.whatsapp.net",
+     "type": "text"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "status@broadcast",
+    "sender": "15550002222:3@s.whatsapp.net",
+    "from_me": false,
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "777@broadcast",
+     "participant": "15550002222:3@s.whatsapp.net"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "777@broadcast",
+     "class": "message",
+     "participant": "15550002222:3@s.whatsapp.net",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "777@broadcast",
+    "sender": "15550002222:3@s.whatsapp.net",
+    "from_me": false,
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "120363000000000001@newsletter",
+     "server_id": "100"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "120363000000000001@newsletter",
+     "class": "message",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "120363000000000001@newsletter",
+    "sender": "120363000000000001@newsletter",
+    "from_me": false,
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "1@bot"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "1@bot",
+     "class": "message",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": {
+    "id": "3EB0AA",
+    "chat": "1@bot",
+    "sender": "1@bot",
+    "from_me": false,
+    "ts": 1700000000
+   }
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "15550002222:3@s.whatsapp.net",
+     "recipient": "15550003333@s.whatsapp.net"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "15550002222:3@s.whatsapp.net",
+     "class": "message",
+     "recipient": "15550003333@s.whatsapp.net",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": null
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "123-456@g.us"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "123-456@g.us",
+     "class": "message",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": null
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "3EB0AA",
+     "t": "1700000000",
+     "type": "text",
+     "from": "x@unknown"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "3EB0AA",
+     "to": "x@unknown",
+     "class": "message",
+     "type": "text",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": null
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "t": "1",
+     "from": "15550002222:3@s.whatsapp.net"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "to": "15550002222:3@s.whatsapp.net",
+     "class": "message",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": null
+  },
+  {
+   "node": {
+    "tag": "message",
+    "attrs": {
+     "id": "A",
+     "t": "1"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "A",
+     "class": "message",
+     "from": "15550001111:7@s.whatsapp.net"
+    }
+   },
+   "envelope": null
+  }
+ ],
+ "acks": [
+  {
+   "node": {
+    "tag": "receipt",
+    "attrs": {
+     "id": "R1",
+     "from": "15550002222:3@s.whatsapp.net",
+     "t": "1"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "R1",
+     "to": "15550002222:3@s.whatsapp.net",
+     "class": "receipt"
+    }
+   }
+  },
+  {
+   "node": {
+    "tag": "receipt",
+    "attrs": {
+     "id": "R2",
+     "from": "123-456@g.us",
+     "participant": "15550002222:3@s.whatsapp.net",
+     "type": "read",
+     "t": "1"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "R2",
+     "to": "123-456@g.us",
+     "class": "receipt",
+     "participant": "15550002222:3@s.whatsapp.net",
+     "type": "read"
+    }
+   }
+  },
+  {
+   "node": {
+    "tag": "receipt",
+    "attrs": {
+     "id": "R3",
+     "from": "15550001111@s.whatsapp.net",
+     "recipient": "15550002222@s.whatsapp.net",
+     "type": "retry",
+     "t": "1"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "R3",
+     "to": "15550001111@s.whatsapp.net",
+     "class": "receipt",
+     "recipient": "15550002222@s.whatsapp.net",
+     "type": "retry"
+    }
+   }
+  },
+  {
+   "node": {
+    "tag": "notification",
+    "attrs": {
+     "id": "N1",
+     "from": "s.whatsapp.net",
+     "type": "encrypt",
+     "t": "1"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "N1",
+     "to": "s.whatsapp.net",
+     "class": "notification",
+     "type": "encrypt"
+    }
+   }
+  },
+  {
+   "node": {
+    "tag": "notification",
+    "attrs": {
+     "id": "N2",
+     "from": "123-456@g.us",
+     "participant": "15550002222:3@s.whatsapp.net",
+     "type": "w:gp2",
+     "t": "1"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "N2",
+     "to": "123-456@g.us",
+     "class": "notification",
+     "participant": "15550002222:3@s.whatsapp.net",
+     "type": "w:gp2"
+    }
+   }
+  },
+  {
+   "node": {
+    "tag": "call",
+    "attrs": {
+     "id": "C1",
+     "from": "15550002222:3@s.whatsapp.net",
+     "t": "1"
+    }
+   },
+   "ack": {
+    "tag": "ack",
+    "attrs": {
+     "id": "C1",
+     "to": "15550002222:3@s.whatsapp.net",
+     "class": "call"
+    }
+   }
+  }
+ ]
+}

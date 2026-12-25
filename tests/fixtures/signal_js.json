@@ -1,0 +1,36 @@
+{
+  "about": "Made by the npm package libsignal 7.0.1. All keys here are throwaway test keys.",
+  "identity": "mOBZpeAuUC0AlVssp3TBBPAFPynDrQuX72s9zfIEzV8=",
+  "signed_prekey": "6Cb3xaOHm1u7mdyqCY/nn2i8rCpvNwXg7F/yX/u7HGc=",
+  "one_time_prekey": "2D4BbI+Gopcdhwiia+sxabEmJtcZWX2YJ6mAamKdbk4=",
+  "opening": [
+    {
+      "text": "Good morning",
+      "type": "pkmsg",
+      "ciphertext": "MwgBEiEFNV67tKtLGchERCrqfZND89Xfd6ZY3PTx8ZqSZLi96AwaIQX+yjujqZwQ9936g77C0QdUv2Jd4A+3ihgXqJOtk0LzWSJCMwohBQZRvdpzZhHVvRtSUQJ3mYbGkuQSOpr4AqdIT3ecxpdGEAAYACIQTDdzzsSeuYfTvXYJcTQ2Z9JQjgL4he99KPdyMAE="
+    },
+    {
+      "text": "Are you there?",
+      "type": "pkmsg",
+      "ciphertext": "MwgBEiEFNV67tKtLGchERCrqfZND89Xfd6ZY3PTx8ZqSZLi96AwaIQX+yjujqZwQ9936g77C0QdUv2Jd4A+3ihgXqJOtk0LzWSJCMwohBQZRvdpzZhHVvRtSUQJ3mYbGkuQSOpr4AqdIT3ecxpdGEAEYACIQyip7CCw78PO9phxe/3aIsE422HNmI0MlKPdyMAE="
+    }
+  ],
+  "session": "CssCCAMSIQWgS+NiAk66tFic5NLxoEu14CdRxUxRMNZVfMyMIuVqIxohBf7KO6OpnBD33fqDvsLRB1S/Yl3gD7eKGBeok62TQvNZIiBk82/+BKSW7vhBh42UJifwcD+4TrHDOAfDgcU/tipLbjJrCiEFqM3jUE8WufpdFbrAWz+Z+5ejSLFxRZkxCOr/CWgeZmMSIOjSCN2kbY2dUzzeDEhNXb0syY5sXCwtEOOZpEqeQ2xvGiQIARIgTUu2pUgDud8uGEI3u+IfNVZwrkY34BJWO+t6EnmRPvk6SQohBQZRvdpzZhHVvRtSUQJ3mYbGkuQSOpr4AqdIT3ecxpdGGiQIAhIgMV6RaucwhXFnfrsoCWU4eDebfdbfXG/fkC3YvWR5wuhQ93JYg25qIQU1Xru0q0sZyEREKup9k0Pz1d93pljc9PHxmpJkuL3oDA==",
+  "following": [
+    {
+      "text": "Great",
+      "type": "msg",
+      "ciphertext": "MwohBeO0/BC0B2nLLX73hPctYn+VGuzxrDzu/QwCckaLHkZ0EAAYASIQOOay6fVJK4IVP17g9AdfI5SPXCvjVnp2"
+    },
+    {
+      "text": "Café at 5?",
+      "type": "msg",
+      "ciphertext": "MwohBeO0/BC0B2nLLX73hPctYn+VGuzxrDzu/QwCckaLHkZ0EAEYASIQqj7KJxYj8x0m30v8UrrAyhZu4EOWGRvM"
+    },
+    {
+      "text": "☕",
+      "type": "msg",
+      "ciphertext": "MwohBeO0/BC0B2nLLX73hPctYn+VGuzxrDzu/QwCckaLHkZ0EAIYASIQoj2vRBUFpMH9jupngryU9uLNbvy0bATO"
+    }
+  ]
+}

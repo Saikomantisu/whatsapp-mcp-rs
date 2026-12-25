@@ -1,0 +1,852 @@
+//! Chats and messages in SQLite.
+use crate::{
+    describe::{content, describe},
+    protocol::{
+        jid::Jid,
+        proto::{
+            Message, MessageKey, WebMessageInfo,
+            message::{ProtocolMessage, ReactionMessage, protocol_message::Type},
+        },
+    },
+};
+use anyhow::{Context, Result};
+use chrono::{Local, TimeZone};
+use prost::Message as _;
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, ToSql, params, params_from_iter,
+    types::{Assign, FromSql, FromSqlError, FromSqlResult, Value, ValueRef},
+};
+use serde::Serialize;
+use std::{collections::HashSet, ops::Not, path::Path};
+
+// The same tables as version 1, so that an existing messages.db keeps working.
+const SCHEMA: &str = "
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = FULL;
+  PRAGMA fullfsync = ON;
+  CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+  CREATE TABLE IF NOT EXISTS lids (lid TEXT PRIMARY KEY, pn TEXT UNIQUE);
+  CREATE TABLE IF NOT EXISTS contacts (jid TEXT PRIMARY KEY, name TEXT, notify TEXT);
+  CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT, ts INTEGER DEFAULT 0, unread INTEGER DEFAULT 0, archived INTEGER DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS messages (
+    chat TEXT, id TEXT, ts INTEGER, sender TEXT, from_me INTEGER, kind TEXT, text TEXT,
+    reply_to TEXT, edited INTEGER DEFAULT 0, raw BLOB, PRIMARY KEY (chat, id));
+  CREATE INDEX IF NOT EXISTS messages_ts ON messages (chat, ts);
+  CREATE INDEX IF NOT EXISTS messages_id ON messages (id);
+  CREATE TABLE IF NOT EXISTS reactions (chat TEXT, id TEXT, sender TEXT, emoji TEXT, PRIMARY KEY (chat, id, sender));
+";
+
+/// A message to store.
+#[derive(Clone, Copy)]
+pub struct Incoming<'a> {
+    pub chat: &'a Jid,
+    pub sender: &'a Jid,
+    pub from_me: bool,
+    pub id: &'a str,
+    pub ts: u64,
+    pub push_name: Option<&'a str>,
+    pub message: &'a Message,
+}
+
+pub struct Found {
+    pub jid: Jid,
+    pub name: String,
+    pub phone: Option<String>,
+    /// The query is the full name the user saved, or a group's name. Names people chose themselves never count.
+    pub exact: bool,
+}
+
+/// The original of a stored message, needed to quote or resend it.
+pub struct Original {
+    pub sender: Jid,
+    pub from_me: bool,
+    pub message: Message,
+}
+
+#[derive(Default)]
+pub struct Search<'a> {
+    pub chat: Option<&'a Jid>,
+    pub query: Option<&'a str>,
+    pub before: Option<i64>,
+    pub limit: u32,
+}
+
+#[derive(Serialize)]
+pub struct ChatRow {
+    pub jid: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(skip_serializing_if = "Not::not")]
+    pub group: bool,
+    pub unread: i64,
+    #[serde(skip_serializing_if = "Not::not")]
+    pub archived: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct MessageRow {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    pub from: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Not::not")]
+    pub edited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<String>,
+}
+
+impl ToSql for Jid {
+    fn to_sql(&self, target: Assign<'_>) -> rusqlite::Result<()> {
+        self.to_string().to_sql(target)
+    }
+}
+impl FromSql for Jid {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        value.as_str()?.parse().map_err(|error: anyhow::Error| FromSqlError::Other(error.into()))
+    }
+}
+
+/// Local time, e.g. 2026-12-24 21:26:00
+fn when(ts: i64) -> Option<String> {
+    let time = Local.timestamp_opt(ts, 0).single().filter(|_| ts != 0)?;
+    Some(time.format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+fn clip(text: &str, length: usize) -> String {
+    match text.char_indices().nth(length) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.into(),
+    }
+}
+
+pub struct Store {
+    db: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.execute_batch(SCHEMA)?;
+        db.set_prepared_statement_cache_capacity(64);
+        Ok(Self { db })
+    }
+
+    fn run(&self, sql: &str, args: impl Params) -> Result<usize> {
+        Ok(self.db.prepare_cached(sql)?.execute(args)?)
+    }
+    fn all<T>(
+        &self,
+        sql: &str,
+        args: impl Params,
+        read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        Ok(self.db.prepare_cached(sql)?.query_map(args, read)?.collect::<rusqlite::Result<_>>()?)
+    }
+    /// The first column of the first row.
+    fn one<T: FromSql>(&self, sql: &str, args: impl Params) -> Result<Option<T>> {
+        Ok(self.db.prepare_cached(sql)?.query_row(args, |row| row.get(0)).optional()?)
+    }
+    /// All or nothing. Inside another one it is simply part of that.
+    fn tx<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.db.is_autocommit() {
+            return work();
+        }
+        let tx = self.db.unchecked_transaction()?; // rolls back when dropped
+        let done = work()?;
+        tx.commit()?;
+        Ok(done)
+    }
+
+    // ---- who is who ----
+
+    /// Remembers whose data this is, and wipes it if a different account gets linked.
+    pub fn set_me(&self, phone: &Jid, lid: Option<&Jid>) -> Result<()> {
+        let phone = phone.bare();
+        self.tx(|| {
+            // Someone who got a new number keeps their LID, and is still the same account.
+            let same_lid = self.me()?.is_some_and(|me| me.is_lid() && lid.is_some_and(|lid| lid.bare() == me));
+            if self.my_number()?.is_some_and(|old| old != phone) && !same_lid {
+                for table in ["lids", "contacts", "chats", "messages", "reactions"] {
+                    self.run(&format!("DELETE FROM {table}"), [])?;
+                }
+            }
+            self.run("INSERT OR REPLACE INTO meta VALUES ('me', ?)", [&phone])?;
+            self.save_contact(&phone, None, None)?; // so that "Me" can be found before there is a chat with ourselves
+            lid.map_or(Ok(()), |lid| self.learn(lid, &phone))
+        })
+    }
+    fn my_number(&self) -> Result<Option<Jid>> {
+        self.one("SELECT value FROM meta WHERE key = 'me'", [])
+    }
+    pub fn me(&self) -> Result<Option<Jid>> {
+        self.my_number()?.map(|me| self.canon(&me)).transpose()
+    }
+
+    /// WhatsApp names one person by phone number or by "LID". The LID is used once it is known. Drops the device part.
+    pub fn canon(&self, jid: &Jid) -> Result<Jid> {
+        let jid = jid.bare();
+        let lid = if jid.is_phone() { self.one("SELECT lid FROM lids WHERE pn = ?", [&jid])? } else { None };
+        Ok(lid.unwrap_or(jid))
+    }
+
+    /// Records that two addresses are the same person, in either order, and merges their data.
+    pub fn learn(&self, a: &Jid, b: &Jid) -> Result<()> {
+        let (a, b) = (a.bare(), b.bare());
+        let (lid, phone) = if a.is_lid() { (a, b) } else { (b, a) };
+        if !lid.is_lid() || !phone.is_phone() || self.phone_jid(&lid)?.as_ref() == Some(&phone) {
+            return Ok(());
+        }
+        self.tx(|| {
+            let both = [&lid, &phone];
+            self.run("DELETE FROM lids WHERE lid = ?1 OR pn = ?2", both)?;
+            self.run("INSERT INTO lids VALUES (?1, ?2)", both)?;
+            self.run("UPDATE OR IGNORE messages SET chat = ?1 WHERE chat = ?2", both)?;
+            self.run("DELETE FROM messages WHERE chat = ?", [&phone])?;
+            self.run("UPDATE messages SET sender = ?1 WHERE sender = ?2", both)?;
+            self.run("UPDATE OR IGNORE reactions SET chat = ?1 WHERE chat = ?2", both)?;
+            self.run("UPDATE OR IGNORE reactions SET sender = ?1 WHERE sender = ?2", both)?;
+            self.run("DELETE FROM reactions WHERE chat = ?1 OR sender = ?1", [&phone])?;
+            self.run(
+                "INSERT INTO chats SELECT ?1, name, ts, unread, archived FROM chats WHERE jid = ?2 ON CONFLICT (jid) DO UPDATE SET
+                name = COALESCE(excluded.name, name), ts = MAX(ts, excluded.ts), unread = unread + excluded.unread, archived = excluded.archived",
+                both,
+            )?;
+            self.run("DELETE FROM chats WHERE jid = ?", [&phone])?;
+            self.run(
+                "INSERT INTO contacts SELECT ?1, name, notify FROM contacts WHERE jid = ?2 ON CONFLICT (jid) DO UPDATE SET
+                name = COALESCE(excluded.name, name), notify = COALESCE(excluded.notify, notify)",
+                both,
+            )?;
+            self.run("DELETE FROM contacts WHERE jid = ?", [&phone])?;
+            Ok(())
+        })
+    }
+
+    /// The other direction of `canon`: a person's phone-number address, if known.
+    pub fn phone_jid(&self, jid: &Jid) -> Result<Option<Jid>> {
+        let jid = jid.bare();
+        if jid.is_phone() { Ok(Some(jid)) } else { self.one("SELECT pn FROM lids WHERE lid = ?", [&jid]) }
+    }
+
+    // ---- writing what WhatsApp sends ----
+
+    /// `name` is one the user saved, `notify` one the person chose.
+    pub fn save_contact(&self, jid: &Jid, name: Option<&str>, notify: Option<&str>) -> Result<()> {
+        let known = |text: Option<&str>| text.filter(|text| !text.is_empty()).map(str::to_owned);
+        self.run(
+            "INSERT INTO contacts VALUES (?, ?, ?) ON CONFLICT (jid) DO UPDATE SET
+            name = COALESCE(excluded.name, name), notify = COALESCE(excluded.notify, notify)",
+            params![self.canon(jid)?, known(name), known(notify)],
+        )?;
+        Ok(())
+    }
+
+    /// Stores a message, or applies it when it is an edit, a delete or a reaction. Resent copies change nothing.
+    pub fn message(&self, incoming: &Incoming<'_>) -> Result<()> {
+        let chat = self.canon(incoming.chat)?;
+        if chat.is_broadcast() {
+            return Ok(());
+        }
+        let me = if incoming.from_me { self.me()? } else { None };
+        let sender = me.map_or_else(|| self.canon(incoming.sender), Ok)?;
+        let content = content(incoming.message);
+        self.tx(|| {
+            let changed = if let Some(change) = &content.protocol_message {
+                self.change(&chat, &sender, incoming, change)?
+            } else if let Some(reaction) = &content.reaction_message {
+                self.react(&chat, &sender, reaction)?
+            } else {
+                self.insert(&chat, &sender, incoming)?
+            };
+            // Answering from any device means the chat was read.
+            if changed && incoming.from_me { self.mark_read(&chat) } else { Ok(()) }
+        })
+    }
+
+    fn insert(&self, chat: &Jid, sender: &Jid, incoming: &Incoming<'_>) -> Result<bool> {
+        let &Incoming { from_me, id, message, .. } = incoming;
+        let Some(info) = describe(message).filter(|_| !id.is_empty()) else { return Ok(false) };
+        let ts = i64::try_from(incoming.ts).unwrap_or(0);
+        if !from_me && incoming.push_name.is_some() {
+            self.save_contact(sender, None, incoming.push_name)?;
+        }
+        // A resent copy must not undo an edit or a delete that was already applied.
+        let new = self.run(
+            "INSERT OR IGNORE INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            params![chat, id, ts, sender, from_me, info.kind, info.text, info.reply_to, raw(chat, sender, incoming)],
+        )? > 0;
+        if new {
+            self.run(
+                "INSERT INTO chats (jid, ts, unread) VALUES (?, ?, ?) ON CONFLICT (jid) DO UPDATE SET
+                ts = MAX(ts, excluded.ts), unread = unread + excluded.unread",
+                params![chat, ts, !from_me],
+            )?;
+        }
+        Ok(new)
+    }
+
+    /// An edit or a delete. The id in it can be any id, so it only counts for messages its sender wrote in this chat.
+    fn change(&self, chat: &Jid, sender: &Jid, incoming: &Incoming<'_>, change: &ProtocolMessage) -> Result<bool> {
+        let Some(id) = change.key.as_ref().and_then(|key| key.id.as_deref()) else { return Ok(false) };
+        // Compared as a number: the generated accessor reads a missing or unknown type as "delete".
+        // A change can overtake its message, or belong to one from before we were linked. It then leaves a row of its own,
+        // which the late message does not replace. Not in groups, where members could hide each other's messages this way.
+        let may_add = !chat.is_group();
+        if change.r#type == Some(Type::Revoke as i32) {
+            let changed = self.run(
+                "UPDATE messages SET kind = 'deleted', text = '[deleted]', raw = NULL WHERE chat = ? AND id = ? AND sender = ?",
+                params![chat, id, sender],
+            )?;
+            let added = "INSERT OR IGNORE INTO messages (chat, id, ts, sender, from_me, kind, text) VALUES (?, ?, ?, ?, ?, 'deleted', '[deleted]')";
+            let ts = i64::try_from(incoming.ts).unwrap_or(0);
+            Ok(changed > 0 || may_add && self.run(added, params![chat, id, ts, sender, incoming.from_me])? > 0)
+        } else if change.r#type == Some(Type::MessageEdit as i32) {
+            let Some(message) = change.edited_message.as_deref() else { return Ok(false) };
+            let Some(info) = describe(message) else { return Ok(false) };
+            let edited = Incoming { id, message, ..*incoming };
+            let added = may_add && self.insert(chat, sender, &edited)?;
+            let changed = self.run(
+                "UPDATE messages SET text = ?, edited = 1, raw = ? WHERE chat = ? AND id = ? AND sender = ? AND kind <> 'deleted'",
+                params![info.text, raw(chat, sender, &edited), chat, id, sender],
+            )?;
+            Ok(added || changed > 0)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn react(&self, chat: &Jid, sender: &Jid, reaction: &ReactionMessage) -> Result<bool> {
+        let Some(id) = reaction.key.as_ref().and_then(|key| key.id.as_deref()) else { return Ok(false) };
+        // The text is shown next to names, so it must not be able to pass for one.
+        let odd = |c: char| c.is_ascii_alphabetic() || c.is_whitespace() || c == ',';
+        if reaction.text().chars().count() > 16 || reaction.text().contains(odd) {
+            return Ok(false);
+        }
+        let changed = match reaction.text() {
+            "" => {
+                self.run("DELETE FROM reactions WHERE chat = ? AND id = ? AND sender = ?", params![chat, id, sender])?
+            }
+            emoji => self.run(
+                "INSERT OR REPLACE INTO reactions SELECT chat, id, ?, ? FROM messages WHERE chat = ? AND id = ?",
+                params![sender, emoji, chat, id],
+            )?,
+        };
+        Ok(changed > 0)
+    }
+
+    pub fn mark_read(&self, chat: &Jid) -> Result<()> {
+        self.run("UPDATE chats SET unread = 0 WHERE jid = ?", [self.canon(chat)?])?;
+        Ok(())
+    }
+
+    // ---- reading ----
+
+    pub fn count_chats(&self) -> Result<i64> {
+        Ok(self.one("SELECT COUNT(*) FROM chats", [])?.unwrap_or(0))
+    }
+    pub fn count_messages(&self) -> Result<i64> {
+        Ok(self.one("SELECT COUNT(*) FROM messages", [])?.unwrap_or(0))
+    }
+    pub fn has_chat(&self, chat: &Jid) -> Result<bool> {
+        Ok(self.one::<i64>("SELECT 1 FROM chats WHERE jid = ?", [self.canon(chat)?])?.is_some())
+    }
+
+    /// The phone number as `+911234567890`.
+    pub fn phone(&self, jid: &Jid) -> Result<Option<String>> {
+        Ok(self.phone_jid(jid)?.map(|phone| format!("+{}", phone.user)))
+    }
+
+    /// The name the user saved and the name the person chose.
+    fn contact(&self, jid: &Jid) -> Result<(Option<String>, Option<String>)> {
+        let names =
+            self.all("SELECT name, notify FROM contacts WHERE jid = ?", [jid], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(names.into_iter().next().unwrap_or_default())
+    }
+
+    /// What to call someone. A name they chose themselves starts with `~`, as in WhatsApp: it proves nothing.
+    pub fn name(&self, jid: &Jid) -> Result<String> {
+        if self.me()?.as_ref() == Some(jid) {
+            return Ok("Me".into());
+        }
+        let (saved, chosen) = self.contact(jid)?;
+        let chat = || self.one::<Option<String>>("SELECT name FROM chats WHERE jid = ?", [jid]);
+        let chosen =
+            chosen.map(|name| format!("~{}", clip(&name.split_whitespace().collect::<Vec<_>>().join(" "), 40)));
+        if let Some(name) = saved.or(chat()?.flatten()).or(chosen) {
+            return Ok(name);
+        }
+        Ok(self.phone(jid)?.unwrap_or_else(|| jid.to_string()))
+    }
+
+    /// Every person and group whose name or number contains `query`.
+    pub fn find(&self, query: &str) -> Result<Vec<Found>> {
+        let (me, query) = (self.me()?, query.trim().to_lowercase());
+        let is_number = query.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "+()-".contains(c));
+        let digits: String = query.chars().filter(|c| is_number && c.is_ascii_digit()).collect();
+        let everyone: Vec<Jid> = self.all(
+            "SELECT jid, MAX(ts) t FROM (SELECT jid, ts FROM chats UNION ALL SELECT jid, 0 FROM contacts) GROUP BY jid ORDER BY t DESC",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut found = Vec::new();
+        for jid in everyone {
+            let (name, phone, (saved, chosen)) = (self.name(&jid)?, self.phone(&jid)?, self.contact(&jid)?);
+            let named = [Some(&name), chosen.as_ref()].into_iter().flatten().any(|n| n.to_lowercase().contains(&query));
+            let numbered = !digits.is_empty() && phone.as_ref().is_some_and(|phone| phone.contains(&digits));
+            // People choose their own display name, so only a name the user saved (or a group's name) can count as exact.
+            let trusted = if jid.is_group() || me.as_ref() == Some(&jid) { Some(&name) } else { saved.as_ref() };
+            let exact = trusted.is_some_and(|name| name.to_lowercase() == query);
+            if named || numbered {
+                found.push(Found { jid, name, phone, exact });
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn chats(&self, query: Option<&str>, unread_only: bool, limit: u32) -> Result<Vec<ChatRow>> {
+        let matches: Option<HashSet<Jid>> = query
+            .map(|query| anyhow::Ok(self.find(query)?.into_iter().map(|found| found.jid).collect()))
+            .transpose()?;
+        let rows = self.all(
+            "SELECT jid, ts, unread, archived FROM chats WHERE unread > 0 OR NOT ? ORDER BY ts DESC",
+            [unread_only],
+            |row| Ok((row.get::<_, Jid>(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let wanted = rows.into_iter().filter(|(jid, ..)| matches.as_ref().is_none_or(|matches| matches.contains(jid)));
+        wanted
+            .take(limit as usize)
+            .map(|(jid, ts, unread, archived)| {
+                Ok(ChatRow {
+                    name: self.name(&jid)?,
+                    phone: self.phone(&jid)?,
+                    group: jid.is_group(),
+                    unread,
+                    archived,
+                    time: when(ts),
+                    last: self.last(&jid)?,
+                    jid: jid.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    fn last(&self, chat: &Jid) -> Result<Option<String>> {
+        let last = self.messages(&Search { chat: Some(chat), limit: 1, ..Search::default() })?.pop();
+        Ok(last.map(|last| format!("{}: {}", last.from, clip(&last.text, 120))))
+    }
+
+    /// The newest messages that match, oldest first.
+    pub fn messages(&self, search: &Search<'_>) -> Result<Vec<MessageRow>> {
+        let (mut filter, mut args) = (String::from("1"), Vec::<Value>::new());
+        if let Some(chat) = search.chat {
+            filter += " AND chat = ?";
+            args.push(self.canon(chat)?.to_string().into());
+        }
+        if let Some(before) = search.before {
+            filter += " AND ts < ?";
+            args.push(before.into());
+        }
+        // shortcut: LIKE scans the table, switch to an FTS5 index if search gets slow (roughly 1M+ messages)
+        if let Some(query) = search.query {
+            filter += r" AND text LIKE ? ESCAPE '\'";
+            let literal = query.replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_");
+            args.push(format!("%{literal}%").into());
+        }
+        args.push(search.limit.into());
+        let sql = format!(
+            "SELECT id, ts, chat, sender, from_me, kind, text, reply_to, edited FROM messages WHERE {filter} ORDER BY ts DESC, rowid DESC LIMIT ?"
+        );
+        let rows = self.all(&sql, params_from_iter(args), |row| {
+            let (chat, sender, from_me): (Jid, Jid, bool) = (row.get(2)?, row.get(3)?, row.get(4)?);
+            let kind: String = row.get(5)?;
+            let message = MessageRow {
+                id: row.get(0)?,
+                time: when(row.get(1)?),
+                chat: None,
+                from: "Me".into(),
+                text: row.get(6)?,
+                media: ["image", "video", "ptv", "audio", "document", "sticker"].contains(&&*kind).then_some(kind),
+                reply_to: row.get(7)?,
+                edited: row.get(8)?,
+                reactions: None,
+            };
+            Ok((message, chat, (!from_me).then_some(sender)))
+        })?;
+        rows.into_iter()
+            .rev()
+            .map(|(mut message, chat, sender)| {
+                if let Some(sender) = sender {
+                    message.from = self.name(&sender)?;
+                }
+                if search.chat.is_none() {
+                    message.chat = Some(self.name(&chat)?);
+                }
+                message.reactions = self.reactions(&chat, &message.id)?;
+                Ok(message)
+            })
+            .collect()
+    }
+
+    fn reactions(&self, chat: &Jid, id: &str) -> Result<Option<String>> {
+        let rows =
+            self.all("SELECT sender, emoji FROM reactions WHERE chat = ? AND id = ?", params![chat, id], |row| {
+                Ok((row.get::<_, Jid>(0)?, row.get::<_, String>(1)?))
+            })?;
+        let named = rows.iter().map(|(sender, emoji)| Ok(format!("{emoji} {}", self.name(sender)?)));
+        let named: Vec<_> = named.collect::<Result<_>>()?;
+        Ok((!named.is_empty()).then(|| named.join(", ")))
+    }
+
+    /// The original WhatsApp message.
+    pub fn original(&self, id: &str, chat: &Jid) -> Result<Original> {
+        let mut found = self.all(
+            "SELECT sender, from_me, raw FROM messages WHERE id = ? AND chat = ?",
+            params![id, self.canon(chat)?],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<Vec<u8>>>(2)?)),
+        )?;
+        let (sender, from_me, raw) = found.pop().with_context(|| format!("No message with id {id} in that chat."))?;
+        let raw = WebMessageInfo::decode(&*raw.context("That message was deleted.")?);
+        let message =
+            raw.ok().and_then(|raw| raw.message).with_context(|| format!("Stored message {id} is damaged."))?;
+        Ok(Original { sender, from_me, message })
+    }
+
+    /// Group names come with a later milestone. Until then only tests, and data from version 1, have them.
+    #[cfg(test)]
+    pub fn name_group(&self, jid: &Jid, name: &str) -> Result<()> {
+        self.run(
+            "INSERT INTO chats (jid, name) VALUES (?1, ?2) ON CONFLICT (jid) DO UPDATE SET name = ?2",
+            params![jid, name],
+        )?;
+        Ok(())
+    }
+}
+
+/// The form in which `messages.raw` keeps a message, the same as in version 1.
+fn raw(chat: &Jid, sender: &Jid, incoming: &Incoming<'_>) -> Vec<u8> {
+    let info = WebMessageInfo {
+        key: MessageKey {
+            remote_jid: Some(chat.to_string()),
+            from_me: Some(incoming.from_me),
+            id: Some(incoming.id.into()),
+            participant: chat.is_group().then(|| sender.to_string()),
+        },
+        message: Some(incoming.message.clone()),
+        message_timestamp: Some(incoming.ts),
+        participant: None,
+        push_name: incoming.push_name.map(Into::into),
+    };
+    info.encode_to_vec()
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::protocol::proto::{
+        ContextInfo,
+        message::{
+            AudioMessage, DocumentMessage, ExtendedTextMessage, FutureProofMessage, Ignored, ImageMessage,
+            LocationMessage, PollCreationMessage, poll_creation_message,
+        },
+    };
+
+    pub const PN: &str = "919000000001@s.whatsapp.net";
+    pub const LID: &str = "555@lid";
+    pub const GROUP: &str = "120363@g.us";
+    pub const BOSS: &str = "919000000003@s.whatsapp.net";
+    const ME: &str = "919999999999@s.whatsapp.net";
+
+    pub fn jid(text: &str) -> Jid {
+        text.parse().unwrap()
+    }
+    pub fn text(text: &str) -> Message {
+        Message { conversation: Some(text.into()), ..Message::default() }
+    }
+    pub fn poll() -> Message {
+        let option = |name: &str| poll_creation_message::Option { option_name: Some(name.into()) };
+        let poll = PollCreationMessage {
+            name: Some("When?".into()),
+            options: vec![option("Sat"), option("Sun")],
+            context_info: None,
+        };
+        Message { poll_creation_message_v3: Some(poll.into()), ..Message::default() }
+    }
+    pub fn reply(text: &str, to: &str) -> Message {
+        let context = ContextInfo { stanza_id: Some(to.into()), ..ContextInfo::default() };
+        let body = ExtendedTextMessage { text: Some(text.into()), context_info: Some(context.into()) };
+        Message { extended_text_message: Some(body.into()), ..Message::default() }
+    }
+    pub fn document(name: &str, caption: &str) -> Message {
+        let body = DocumentMessage {
+            file_name: Some(name.into()),
+            caption: Some(caption.into()),
+            ..DocumentMessage::default()
+        };
+        Message { document_message: Some(body.into()), ..Message::default() }
+    }
+    fn key(id: &str) -> Option<MessageKey> {
+        Some(MessageKey { id: Some(id.into()), ..MessageKey::default() })
+    }
+    fn protocol(id: &str, kind: Option<i32>, edited: Option<Message>) -> Message {
+        let change =
+            ProtocolMessage { key: key(id), r#type: kind, edited_message: edited.map(Box::new), timestamp_ms: None };
+        Message { protocol_message: Some(change.into()), ..Message::default() }
+    }
+    pub fn delete(id: &str) -> Message {
+        protocol(id, Some(0), None)
+    }
+    pub fn edit(id: &str, new: &str) -> Message {
+        protocol(id, Some(14), Some(text(new)))
+    }
+    pub fn reaction(id: &str, emoji: &str) -> Message {
+        let reaction = ReactionMessage { key: key(id), text: Some(emoji.into()), sender_timestamp_ms: None };
+        Message { reaction_message: Some(reaction), ..Message::default() }
+    }
+
+    /// A message from `sender` in `chat`. "me" as the sender means we wrote it on another device.
+    pub fn arrive(store: &Store, id: &str, (chat, sender): (&str, &str), ts: u64, message: &Message) {
+        let from_me = sender == "me";
+        let (chat, sender) = (jid(chat), jid(if from_me { ME } else { sender }));
+        store.message(&Incoming { chat: &chat, sender: &sender, from_me, id, ts, push_name: None, message }).unwrap();
+    }
+
+    /// Two similar contacts and one message.
+    pub fn seeded() -> Store {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.set_me(&jid("919999999999:3@s.whatsapp.net"), None).unwrap();
+        store.save_contact(&jid(PN), Some("Priya"), None).unwrap();
+        store.save_contact(&jid("919000000002@s.whatsapp.net"), Some("Priya Work"), None).unwrap();
+        arrive(&store, "A", (PN, PN), 1000, &text("lunch at 100%?"));
+        store
+    }
+    fn read(store: &Store, chat: &str) -> Vec<MessageRow> {
+        store.messages(&Search { chat: Some(&jid(chat)), limit: 10, ..Search::default() }).unwrap()
+    }
+    fn texts(store: &Store, chat: &str) -> Vec<String> {
+        read(store, chat).into_iter().map(|message| message.text).collect()
+    }
+    fn unread(store: &Store, chat: &str) -> i64 {
+        store.one("SELECT unread FROM chats WHERE jid = ?", [jid(chat)]).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_phone_number_chat_and_its_lid_chat_merge_into_one() {
+        let store = seeded();
+        arrive(&store, "R", (PN, PN), 1000, &reaction("A", "👍"));
+        arrive(&store, "B", (LID, LID), 1001, &text("second"));
+        assert_eq!(store.count_chats().unwrap(), 2);
+        store.learn(&jid(PN), &jid(LID)).unwrap();
+        for chat in [PN, LID] {
+            let got = read(&store, chat);
+            let short: Vec<_> = got.iter().map(|m| (&*m.id, &*m.from, m.reactions.as_deref())).collect();
+            assert_eq!(short, [("A", "Priya", Some("👍 Priya")), ("B", "Priya", None)]);
+        }
+        assert_eq!(store.count_chats().unwrap(), 1);
+        assert_eq!(unread(&store, LID), 2);
+        assert_eq!(store.phone(&jid(LID)).unwrap().unwrap(), "+919000000001");
+        assert_eq!(store.canon(&jid("919000000001:7@s.whatsapp.net")).unwrap(), jid(LID));
+        // The author can still delete what was stored under the other address.
+        arrive(&store, "X", (PN, PN), 1002, &delete("A"));
+        assert_eq!(texts(&store, LID), ["[deleted]", "second"]);
+    }
+
+    #[test]
+    fn edits_deletes_reactions_and_resent_copies() {
+        let store = seeded();
+        let wrapped = FutureProofMessage { message: Some(Box::new(edit("A", "dinner"))) };
+        let wrapped = Message { edited_message: Some(wrapped.into()), ..Message::default() };
+        arrive(&store, "E", (PN, PN), 1001, &wrapped);
+        arrive(&store, "R", (PN, PN), 1002, &reaction("A", "👍"));
+        arrive(&store, "A", (PN, PN), 1000, &text("lunch"));
+        let [message] = &read(&store, PN)[..] else { panic!("one message expected") };
+        assert_eq!((&*message.text, message.edited, message.reactions.as_deref()), ("dinner", true, Some("👍 Priya")));
+
+        arrive(&store, "R", (PN, PN), 1003, &reaction("A", ""));
+        arrive(&store, "D", (PN, PN), 1004, &delete("A"));
+        arrive(&store, "A", (PN, PN), 1000, &text("lunch"));
+        arrive(&store, "E", (PN, PN), 1001, &edit("A", "dinner"));
+        let [message] = &read(&store, PN)[..] else { panic!("one message expected") };
+        assert_eq!((&*message.text, message.reactions.as_deref()), ("[deleted]", None));
+        assert!(store.original("A", &jid(PN)).err().unwrap().to_string().contains("deleted"));
+        assert_eq!(unread(&store, PN), 1);
+    }
+
+    #[test]
+    fn only_the_author_can_change_a_message_and_only_in_its_own_chat() {
+        let store = seeded();
+        arrive(&store, "M", (PN, "me"), 1001, &text("mine"));
+        arrive(&store, "G", (GROUP, PN), 1001, &text("hello all"));
+        for change in [delete, |id: &str| edit(id, "forged")] {
+            arrive(&store, "1", (BOSS, BOSS), 1002, &change("A")); // a stranger, from their own chat
+            arrive(&store, "2", (PN, PN), 1002, &change("M")); // the other person, about my message
+            arrive(&store, "3", (PN, "me"), 1002, &change("A")); // me, about theirs
+            arrive(&store, "4", (GROUP, BOSS), 1002, &change("G")); // another member of the group
+            arrive(&store, "5", (PN, PN), 1002, &change("G")); // the author, but in another chat
+        }
+        arrive(&store, "6", (BOSS, BOSS), 1002, &reaction("A", "💩"));
+        // A missing or unknown type is not a delete.
+        arrive(&store, "7", (PN, PN), 1002, &protocol("A", None, None));
+        arrive(&store, "8", (PN, PN), 1002, &protocol("A", Some(99), Some(text("forged"))));
+        // What someone claims about a message that their own chat does not have stays in their own chat.
+        assert_eq!(texts(&store, PN), ["lunch at 100%?", "mine", "[deleted]"]);
+        assert_eq!(texts(&store, BOSS), ["[deleted]"]);
+        assert_eq!(texts(&store, GROUP), ["hello all"]);
+        assert!(read(&store, PN).iter().all(|message| message.reactions.is_none()));
+        arrive(&store, "9", (PN, "me"), 1003, &delete("M"));
+        assert_eq!(texts(&store, PN), ["lunch at 100%?", "[deleted]", "[deleted]"]);
+    }
+
+    #[test]
+    fn a_change_that_overtakes_its_message_is_kept() {
+        let store = seeded();
+        arrive(&store, "D", (PN, PN), 1002, &delete("N"));
+        arrive(&store, "N", (PN, PN), 1001, &text("sent by mistake"));
+        arrive(&store, "E", (PN, PN), 1004, &edit("O", "at six"));
+        arrive(&store, "O", (PN, PN), 1003, &text("at five"));
+        assert_eq!(texts(&store, PN), ["lunch at 100%?", "[deleted]", "at six"]);
+        assert!(read(&store, PN)[2].edited);
+        assert_eq!(unread(&store, PN), 2);
+        // In a group it would let one member hide what another is about to say.
+        arrive(&store, "F", (GROUP, BOSS), 1005, &delete("P"));
+        arrive(&store, "P", (GROUP, PN), 1006, &text("hello all"));
+        assert_eq!(texts(&store, GROUP), ["hello all"]);
+    }
+
+    #[test]
+    fn names_people_chose_cannot_pass_for_others() {
+        let store = seeded();
+        let (boss, hi) = (jid(BOSS), text("hi"));
+        let mut from_boss = Incoming {
+            chat: &boss,
+            sender: &boss,
+            from_me: false,
+            id: "1",
+            ts: 1,
+            push_name: Some("Me"),
+            message: &hi,
+        };
+        store.message(&from_boss).unwrap();
+        assert_eq!(read(&store, BOSS)[0].from, "~Me");
+        (from_boss.id, from_boss.push_name) = ("2", Some("Priya\n- Priya  (old number)"));
+        store.message(&from_boss).unwrap();
+        assert_eq!(store.name(&boss).unwrap(), "~Priya - Priya (old number)");
+        assert!(!store.find("Priya").unwrap().iter().any(|found| found.exact && found.jid == boss));
+        for odd in ["👍 Me, ❤️", "Me", &"❤️".repeat(9)] {
+            arrive(&store, "R", (PN, PN), 1002, &reaction("A", odd));
+        }
+        assert_eq!(read(&store, PN)[0].reactions, None);
+    }
+
+    #[test]
+    fn message_kinds_read_well_and_replies_keep_their_target() {
+        let store = seeded();
+        let voice = AudioMessage { ptt: Some(true), ..AudioMessage::default() };
+        let place = LocationMessage {
+            degrees_latitude: Some(12.5),
+            degrees_longitude: Some(80.25),
+            name: Some("Beach".into()),
+            context_info: None,
+        };
+        let photo = Message { image_message: Some(ImageMessage::default().into()), ..Message::default() };
+        let photo = FutureProofMessage { message: Some(photo.into()) };
+        let bodies = [
+            reply("sure", "A"),
+            Message { audio_message: Some(voice.into()), ..Message::default() },
+            document("bill.pdf", "pay this"),
+            Message { location_message: Some(place.into()), ..Message::default() },
+            poll(),
+            Message { view_once_message_v2: Some(photo.into()), ..Message::default() },
+            Message::default(), // a kind we do not know
+            Message { poll_update_message: Some(Ignored {}), ..Message::default() }, // noise
+            protocol("x", Some(3), None),
+        ];
+        for (i, body) in (0..).zip(&bodies) {
+            arrive(&store, &format!("K{i}"), (GROUP, PN), 1000 + i, body);
+        }
+        let expected = [
+            "sure",
+            "[voice note]",
+            "[document] bill.pdf pay this",
+            "[location] 12.5, 80.25 Beach",
+            "[poll] When?: Sat / Sun",
+            "[image]",
+            "[unsupported message]",
+        ];
+        assert_eq!(texts(&store, GROUP), expected);
+        let got = read(&store, GROUP);
+        assert_eq!(got[0].reply_to.as_deref(), Some("A"));
+        let media: Vec<_> = got.iter().map(|m| m.media.as_deref()).collect();
+        assert_eq!(media, [None, Some("audio"), Some("document"), None, None, Some("image"), None]);
+        arrive(&store, "S", ("status@broadcast", PN), 1000, &text("my day"));
+        assert_eq!(store.count_messages().unwrap(), 8);
+    }
+
+    #[test]
+    fn unread_counts_new_messages_and_answering_resets_it() {
+        let store = seeded();
+        arrive(&store, "B", (PN, PN), 1001, &text("hello?"));
+        arrive(&store, "B", (PN, PN), 1001, &text("hello?"));
+        assert_eq!(unread(&store, PN), 2);
+        assert_eq!(store.chats(None, true, 10).unwrap().len(), 1);
+        arrive(&store, "C", (PN, "me"), 1002, &text("ok"));
+        assert_eq!(unread(&store, PN), 0);
+        assert_eq!(store.chats(None, true, 10).unwrap().len(), 0);
+        arrive(&store, "D", (PN, PN), 1003, &text("great"));
+        arrive(&store, "C", (PN, "me"), 1002, &text("ok")); // a resent copy is not a new answer
+        assert_eq!(unread(&store, PN), 1);
+    }
+
+    #[test]
+    fn search_treats_wildcards_literally() {
+        let store = seeded();
+        let count =
+            |query| store.messages(&Search { query: Some(query), limit: 5, ..Search::default() }).unwrap().len();
+        assert_eq!((count("100%"), count("LUNCH"), count("1%0"), count("l_nch"), count("\\")), (1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn linking_another_account_wipes_the_old_data() {
+        let store = seeded();
+        store.set_me(&jid("919999999999:8@s.whatsapp.net"), Some(&jid("999:8@lid"))).unwrap();
+        assert_eq!((store.count_messages().unwrap(), store.me().unwrap()), (1, Some(jid("999@lid"))));
+        // A new number of the same account.
+        store.set_me(&jid("447000000001@s.whatsapp.net"), Some(&jid("999@lid"))).unwrap();
+        assert_eq!((store.count_messages().unwrap(), store.me().unwrap()), (1, Some(jid("999@lid"))));
+        store.set_me(&jid("447000000000@s.whatsapp.net"), None).unwrap();
+        assert_eq!((store.count_messages().unwrap(), store.count_chats().unwrap()), (0, 0));
+        assert!(store.find("Priya").unwrap().is_empty());
+        assert_eq!(store.me().unwrap(), Some(jid("447000000000@s.whatsapp.net")));
+    }
+
+    #[test]
+    fn the_original_message_can_be_read_back() {
+        let store = seeded();
+        arrive(&store, "B", (PN, "me"), 1001, &reply("sure", "A"));
+        let original = store.original("B", &jid(PN)).unwrap();
+        assert_eq!((original.message, original.from_me), (reply("sure", "A"), true));
+        arrive(&store, "E", (PN, PN), 1002, &edit("A", "dinner"));
+        assert_eq!(store.original("A", &jid(PN)).unwrap().message, text("dinner"));
+        assert_eq!(original.sender, jid(ME));
+        arrive(&store, "B", (BOSS, BOSS), 1001, &text("same id"));
+        assert_eq!(store.original("B", &jid(BOSS)).unwrap().message, text("same id"));
+        assert!(store.original("A", &jid(BOSS)).err().unwrap().to_string().contains("in that chat"));
+    }
+
+    #[test]
+    fn long_texts_are_clipped_between_characters() {
+        assert_eq!(clip("añb", 3), "añb");
+        assert_eq!(clip("añ👍b", 3), "añ👍…");
+    }
+}
