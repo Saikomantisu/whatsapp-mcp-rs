@@ -64,6 +64,7 @@ async fn serve(socket: &Path, wa: &Arc<WhatsApp>, idle: Duration) -> Result<()> 
     // WhatsApp queues messages for linked devices, so nothing is lost while this is not running.
     loop {
         tokio::select! {
+            biased; // a client that is waiting counts more than the end of the idle time
             client = listener.accept() => match client {
                 Ok((stream, _)) => { clients.spawn(talk(stream, wa.clone())); }
                 Err(error) => {
@@ -172,13 +173,37 @@ pub mod tests {
         reply.content[0].as_text().unwrap().text.clone()
     }
 
+    /// The computer is busy, so that the daemon sees a waiting client and the end of the idle time at the same moment.
+    #[tokio::test]
+    async fn a_client_that_comes_just_as_the_idle_time_ends_is_served() {
+        for _ in 0..12 {
+            let home = tempfile::tempdir().unwrap();
+            let dir = home.path().to_owned();
+            let link = Arc::new(FakeLink { state: Mutex::new(ONLINE), ..FakeLink::default() });
+            let running = tokio::spawn({
+                let dir = dir.clone();
+                async move { daemon(&dir, Duration::from_millis(30), |_, _| Ok(link)).await }
+            });
+            let connect = || std::os::unix::net::UnixStream::connect(paths::socket(&dir));
+            soon("the socket", || connect().is_ok()).await;
+            sleep(Duration::from_millis(10)).await;
+            std::thread::sleep(Duration::from_millis(40)); // the daemon runs on this thread too
+            let stream = connect().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let client = ().serve(UnixStream::from_std(stream).unwrap()).await.expect("the client was dropped");
+            client.cancel().await.unwrap();
+            running.await.unwrap().unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn two_daemons_started_together_leave_exactly_one() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("data");
         let start = || fake(&dir, 60_000).stdout(Stdio::null()).kill_on_drop(true).spawn().unwrap();
         let (mut one, mut two) = (start(), start());
-        soon("the socket", || paths::socket(&dir).exists()).await;
+        // The file is there a moment before anyone listens.
+        soon("the socket", || std::os::unix::net::UnixStream::connect(paths::socket(&dir)).is_ok()).await;
         let client = ().serve(UnixStream::connect(paths::socket(&dir)).await.unwrap()).await.unwrap();
         assert_eq!(mode(&dir), 0o700);
         for name in ["daemon2.sock", "daemon.log", "lock.db", "messages.db"] {
