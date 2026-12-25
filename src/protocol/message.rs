@@ -1,13 +1,10 @@
 //! `<message>`, `<receipt>` and `<ack>`: what they mean and how to answer them.
-use super::{
-    jid::Jid,
-    keys::Device,
-    node::{Content, Node},
-    proto,
-    session::Kind,
-};
+use super::{jid::Jid, keys::Device, node::Node, proto, session::Kind};
+use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
 use anyhow::{Context, Result, bail, ensure};
+use hkdf::Hkdf;
 use prost::Message as _;
+use sha2::Sha256;
 
 /// How often to ask for one message before giving up. WhatsApp stops answering after that as well.
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -32,8 +29,6 @@ pub struct Envelope {
     pub sender_alt: Option<Jid>,
     pub push_name: Option<String>,
     pub ts: u64,
-    /// Delivered late because we were offline.
-    pub offline: bool,
     /// Empty when the server withheld the message from linked devices (`<unavailable>`).
     pub payloads: Vec<Payload>,
 }
@@ -98,7 +93,6 @@ pub fn read_envelope(message: &Node, device: &Device) -> Result<Envelope> {
         sender_alt: other_address(message, &person(&sender), ["participant", "sender"], device),
         push_name: message.get("notify").map(Into::into),
         ts: message.need("t")?.parse().context("message with a bad time")?,
-        offline: message.get("offline").is_some(),
         payloads: message.all("enc").filter(|enc| !enc.data().is_empty()).map(payload).collect(),
         chat,
         sender,
@@ -165,12 +159,31 @@ pub fn unpad(plaintext: &[u8]) -> Result<proto::Message> {
     let mut inner = *inner;
     if let Some(outer) = message.message_context_info {
         let context = inner.message_context_info.get_or_insert_with(Default::default);
-        context.device_list_metadata = context.device_list_metadata.take().or(outer.device_list_metadata);
-        context.device_list_metadata_version =
-            context.device_list_metadata_version.or(outer.device_list_metadata_version);
         context.message_secret = context.message_secret.take().or(outer.message_secret);
+        context.message_association = context.message_association.take().or(outer.message_association);
     }
     Ok(inner)
+}
+
+/// Newer phones encrypt an edit once more, with a secret that came with the original message. `author` holds the
+/// addresses of the person who wrote both: the phone uses one of them, and does not say which.
+pub fn open_edit(
+    sealed: &proto::message::SecretEncryptedMessage,
+    secret: &[u8],
+    author: &[Jid],
+) -> Option<proto::message::ProtocolMessage> {
+    let id = sealed.target_message_key.as_ref()?.id.as_deref()?;
+    let iv: &[u8; 12] = sealed.enc_iv().try_into().ok()?;
+    let mut pairs = author.iter().flat_map(|original| author.iter().map(move |edit| format!("{id}{original}{edit}")));
+    let plaintext = pairs.find_map(|about| {
+        let mut key = [0; 32];
+        let info = [about.as_bytes(), b"Message Edit"];
+        Hkdf::<Sha256>::new(None, secret).expand_multi_info(&info, &mut key).ok()?;
+        Aes256Gcm::new(&key.into()).decrypt(iv.into(), sealed.enc_payload()).ok()
+    })?;
+    let mut edit = *proto::Message::decode(&*plaintext).ok()?.protocol_message?;
+    edit.key.clone_from(&sealed.target_message_key); // the one inside may be missing
+    Some(edit)
 }
 
 /// One device's encrypted copy of an outgoing message.
@@ -185,7 +198,6 @@ pub fn plaintexts(to: &Jid, message: &proto::Message) -> (Vec<u8>, Vec<u8>) {
     let sent = proto::message::DeviceSentMessage {
         destination_jid: Some(to.bare().to_string()),
         message: Some(Box::new(message.clone())),
-        phash: None,
     };
     let ours = proto::Message {
         device_sent_message: Some(Box::new(sent)),
@@ -281,14 +293,7 @@ pub fn retry_request(message: &Node, attempt: u32, device: &Device, keys: Option
     let retry = Node::new("retry").attr("v", "1").attr("count", attempt);
     let retry = copy_attrs(retry, message, &[("id", "id"), ("t", "t")]);
     let mut content = vec![retry, Node::new("registration").bytes(device.registration_id.to_be_bytes())];
-    if let Some(mut keys) = keys {
-        if keys.child("device-identity").is_none()
-            && let Content::Nodes(nodes) = &mut keys.content
-        {
-            nodes.push(identity(device));
-        }
-        content.push(keys);
-    }
+    content.extend(keys);
     let copied = [("id", "id"), ("from", "to"), ("recipient", "recipient"), ("participant", "participant")];
     let mut receipt = copy_attrs(Node::new("receipt").attr("type", "retry"), message, &copied);
     if message.get("category") == Some("peer") {
@@ -332,11 +337,9 @@ pub fn read_retry(receipt: &Node, device: &Device) -> Option<RetryAsked> {
     let attempt = retry.get("count").map_or(Some(1), |count| count.parse().ok())?;
     let from = receipt.jid("from")?;
     let chat = person(&from);
-    let (device, chat) = if !is_person(&chat) {
-        (receipt.jid("participant")?, chat)
-    } else if is_me(&from, device) {
+    let (device, chat) = if is_me(&from, device) {
         (from, person(&receipt.jid("recipient")?))
-    } else if receipt.get("recipient").is_none() {
+    } else if is_person(&chat) && receipt.get("recipient").is_none() {
         (from, chat)
     } else {
         return None;
@@ -363,28 +366,13 @@ pub fn ack(node: &Node, device: &Device) -> Node {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use libsignal_protocol::KeyPair;
-    use rand::TryRngCore;
+    use crate::protocol::node::Content;
+    use crate::protocol::codec::tests::{node, unhex};
     use serde_json::Value;
 
     const ANN: &str = "15550002222@s.whatsapp.net";
     const ANN_LID: &str = "900000000002@lid";
 
-    /// Baileys' results, made with its own pure functions.
-    pub fn fixture(text: &str) -> Value {
-        serde_json::from_str(text).unwrap()
-    }
-    pub fn node(json: &Value) -> Node {
-        let mut node = Node::new(json["tag"].as_str().unwrap());
-        for (key, value) in json["attrs"].as_object().unwrap() {
-            node = node.attr(key, value.as_str().unwrap());
-        }
-        match &json["content"] {
-            Value::Array(nodes) => node.nodes(nodes.iter().map(self::node).collect::<Vec<_>>()),
-            Value::String(text) => node.text(text),
-            _ => node,
-        }
-    }
     /// The order of attributes means nothing.
     pub fn sorted(mut node: Node) -> Node {
         node.attrs.sort();
@@ -393,28 +381,18 @@ pub(super) mod tests {
         }
         node
     }
+    /// Baileys' results, made with its own pure functions.
     fn messages() -> Value {
-        fixture(include_str!("../../tests/fixtures/messages.json"))
-    }
-    fn hex(json: &Value) -> Vec<u8> {
-        let text = json.as_str().unwrap();
-        (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+        serde_json::from_str(include_str!("../../tests/fixtures/messages.json")).unwrap()
     }
 
     fn device() -> Device {
-        let key = || KeyPair::generate(&mut rand::rngs::OsRng.unwrap_err());
         Device {
             registration_id: 0x0102,
-            noise: key(),
-            identity: key(),
-            signed_prekey_id: 1,
-            signed_prekey: key(),
-            signed_prekey_signature: vec![0; 64],
-            adv_secret: [0; 32],
             me: Some("15550001111:7@s.whatsapp.net".parse().unwrap()),
             lid: Some("900000000001:7@lid".parse().unwrap()),
             account: b"account".to_vec(),
-            routing: None,
+            ..Device::generate().unwrap()
         }
     }
     fn message(attrs: &[(&str, &str)], enc: &[&str]) -> Node {
@@ -471,14 +449,14 @@ pub(super) mod tests {
         let device = device();
         let sent = [("from", "900000000001@lid"), ("recipient", ANN_LID), ("peer_recipient_pn", ANN)];
         let got = read_envelope(&message(&sent, &["msg"]), &device).unwrap();
-        assert!(got.from_me && !got.peer && !got.offline);
+        assert!(got.from_me && !got.peer);
         assert_eq!((got.chat.to_string().as_str(), got.chat_alt), (ANN_LID, Some(ANN.parse().unwrap())));
         assert_eq!(got.sender_alt.unwrap().to_string(), "15550001111@s.whatsapp.net");
         assert_eq!(got.payloads, [Payload { kind: Some(Kind::Message), ciphertext: vec![1, 2] }]);
 
-        let peer = [("from", "15550001111@s.whatsapp.net"), ("category", "peer"), ("offline", "0")];
+        let peer = [("from", "15550001111@s.whatsapp.net"), ("category", "peer")];
         let got = read_envelope(&message(&peer, &["pkmsg"]), &device).unwrap();
-        assert!(got.peer && got.from_me && got.offline);
+        assert!(got.peer && got.from_me);
         assert_eq!(got.payloads[0].kind, Some(Kind::PreKey));
     }
 
@@ -501,7 +479,6 @@ pub(super) mod tests {
 
         let me = "15550001111@s.whatsapp.net";
         for nonsense in [
-            vec![("from", ANN), ("recipient", "15550003333@s.whatsapp.net")],
             vec![("from", ANN), ("category", "peer")],
             vec![("from", me), ("recipient", "")],
             vec![("from", me), ("recipient", "1-2@g.us")],
@@ -519,8 +496,8 @@ pub(super) mod tests {
     #[test]
     fn unpads_like_baileys() {
         for case in messages()["unpad"].as_array().unwrap() {
-            let got = unpad(&hex(&case["padded"])).ok().map(|message| message.encode_to_vec());
-            assert_eq!(got, case["message"].as_str().map(|_| hex(&case["message"])), "{case}");
+            let got = unpad(&unhex(&case["padded"])).ok().map(|message| message.encode_to_vec());
+            assert_eq!(got, case["message"].as_str().map(|_| unhex(&case["message"])), "{case}");
         }
         for seed in 0..2000u32 {
             let bytes: Vec<u8> = (0..seed % 64).map(|_| rand::random()).collect();
@@ -531,7 +508,7 @@ pub(super) mod tests {
     #[test]
     fn pads_and_wraps_like_baileys() {
         for case in messages()["deviceSent"].as_array().unwrap() {
-            let message = proto::Message::decode(&*hex(&case["message"])).unwrap();
+            let message = proto::Message::decode(&*unhex(&case["message"])).unwrap();
             let strip = |padded: Vec<u8>| {
                 let padding = *padded.last().unwrap();
                 let end = padded.len() - usize::from(padding);
@@ -541,7 +518,7 @@ pub(super) mod tests {
             for _ in 0..50 {
                 let (theirs, ours) = plaintexts(&ANN.parse().unwrap(), &message);
                 assert_eq!((unpad(&theirs).unwrap(), unpad(&ours).unwrap()), (message.clone(), message.clone()));
-                assert_eq!((strip(theirs), strip(ours)), (hex(&case["message"]), hex(&case["ours"])));
+                assert_eq!((strip(theirs), strip(ours)), (unhex(&case["message"]), unhex(&case["ours"])));
             }
         }
     }
@@ -605,11 +582,9 @@ pub(super) mod tests {
         assert!(first[0].child("keys").is_none());
 
         let keys = Node::new("keys").nodes([Node::new("type").bytes([5])]);
-        let second = retry_request(&stanza, KEYS_FROM_ATTEMPT, &device, Some(keys)).remove(0);
+        let second = retry_request(&stanza, KEYS_FROM_ATTEMPT, &device, Some(keys.clone())).remove(0);
         assert_eq!(second.child("retry").unwrap().get("count"), Some("2"));
-        assert_eq!(second.child("keys").unwrap().children()[1].data(), b"account");
-        let again = retry_request(&stanza, 3, &device, second.child("keys").cloned()).remove(0);
-        assert_eq!(again.child("keys").unwrap().all("device-identity").count(), 1);
+        assert_eq!(second.child("keys"), Some(&keys));
 
         let group = message(&[("from", "1-2@g.us"), ("participant", ANN)], &["msg"]);
         check(

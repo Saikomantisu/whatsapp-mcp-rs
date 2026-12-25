@@ -6,9 +6,10 @@ use super::{
 use crate::protocol::{
     SERVER,
     message::plaintexts,
+    node::Node,
     noise::fake::pair,
     pairing::tests::phone as scan,
-    proto::message::{DeviceSentMessage, ProtocolMessage, SenderKeyDistributionMessage},
+    proto::message::{DeviceSentMessage, Ignored, ProtocolMessage},
     session::Kind,
 };
 use prost::Message as _;
@@ -38,6 +39,11 @@ fn node(tag: &str, attrs: &[(&str, &str)]) -> Node {
 }
 fn why<T>(result: Result<T>) -> String {
     format!("{:#}", result.err().expect("this should have failed"))
+}
+
+/// The id of a message that left without a confirmation.
+fn unconfirmed(sent: &Result<String>) -> Option<&str> {
+    sent.as_ref().err()?.downcast_ref::<Unconfirmed>().map(|error| &*error.id)
 }
 
 // ---- the network ----
@@ -273,6 +279,7 @@ impl World {
         world.meet(&keys);
         server.no_backlog().await;
         world.until(|state| state.caught_up).await;
+        assert_eq!(world.heard(), ["linked"]);
         (world, server)
     }
     /// Ann and our phone get our keys, so that they can write to us.
@@ -346,14 +353,14 @@ impl World {
         }
     }
     /// Sends a text and lets the server accept it.
-    async fn sends(&self, server: &mut Server, words: &str) -> Node {
+    async fn sends(&self, server: &mut Server, to: &str, words: &str) -> Node {
         let accept = async {
             let message = self.serve(server).await;
             assert_eq!(message.tag, "message", "{message:?}");
             server.send(accepted(&message));
             message
         };
-        let (id, message) = join!(self.say(words), accept);
+        let (id, message) = join!(self.link.send(jid(to), text(words)), accept);
         assert_eq!(Some(id.unwrap().as_str()), message.get("id"));
         message
     }
@@ -408,16 +415,12 @@ async fn links_then_talks_across_restarts() {
     assert_eq!(world.heard(), ["900000000002@lid them: hello"]);
     assert!(world.app.people.lock().unwrap().contains(&(jid(ANN), jid(ANN_LID))));
 
-    let sent = world.sends(&mut server, "hi Ann").await;
+    let sent = world.sends(&mut server, ANN_LID, "hi Ann").await;
     assert_eq!(sent.get("to"), Some(ANN_LID));
     let to: Vec<_> = sent.child("participants").unwrap().all("to").map(|to| to.get("jid").unwrap()).collect();
     assert_eq!(to, [ANN_LID, "99@lid"], "not to ourselves, and not to the laptop without keys");
     assert_eq!(world.ann.reads(ANN_LID, &sent), text("hi Ann"));
-    let copy = DeviceSentMessage {
-        destination_jid: Some(ANN_LID.into()),
-        message: Some(Box::new(text("hi Ann"))),
-        phash: None,
-    };
+    let copy = DeviceSentMessage { destination_jid: Some(ANN_LID.into()), message: Some(Box::new(text("hi Ann"))) };
     assert_eq!(world.phone.reads("99@lid", &sent).device_sent_message, Some(Box::new(copy)));
 
     world.link.stop().await;
@@ -436,7 +439,7 @@ async fn links_then_talks_across_restarts() {
     assert_eq!((receipt.get("type"), receipt.get("recipient")), (Some("sender"), Some(ANN_LID)));
     let expected = ["linked", "900000000002@lid them: still there?", "900000000002@lid me: on my phone"];
     assert_eq!(world.heard(), expected);
-    let sent = world.sends(&mut server, "yes").await;
+    let sent = world.sends(&mut server, ANN_LID, "yes").await;
     assert_eq!(world.ann.reads(ANN_LID, &sent), text("yes"));
 }
 
@@ -499,19 +502,17 @@ async fn unlinked_on_the_phone_it_starts_over() {
     assert_eq!(on_disk.identity.public_key, server.device.identity.public_key);
     let file = |side| world.folder.path().join(format!("keys.db{side}"));
     assert!(["", "-wal", "-shm"].iter().all(|side| file(side).exists()));
-    assert_eq!(world.heard(), ["linked"]);
+    assert!(world.heard().is_empty());
 }
 
 // ---- receiving ----
 
 #[tokio::test(start_paused = true)]
 async fn what_the_app_cannot_save_comes_again() {
-    let (mut world, server) = World::online().await;
-    world.heard();
+    let (mut world, mut server) = World::online().await;
     let hello = world.ann.writes("A1", ANN_LID, &text("hello"));
     world.app.full.store(true, Relaxed);
     server.send(hello.clone());
-    let mut server = server;
     let mut last = Duration::ZERO;
     for _ in 0..4 {
         let state = world.until(|state| state.connection == Connection::Offline).await;
@@ -543,7 +544,6 @@ async fn what_the_app_cannot_save_comes_again() {
 #[tokio::test(start_paused = true)]
 async fn asks_again_for_what_it_cannot_read() {
     let (world, mut server) = World::online().await;
-    world.heard();
     let mut broken = world.ann.writes("A1", ANN_LID, &text("hello"));
     broken = broken.nodes([node("enc", &[("type", "msg")]).bytes([1, 2, 3])]);
     let mut keys = None;
@@ -562,13 +562,52 @@ async fn asks_again_for_what_it_cannot_read() {
 
     let given_up = server.answer_to(broken.clone()).await;
     assert_eq!((given_up.tag.as_str(), given_up.get("class")), ("ack", Some("message")));
-    assert_eq!(server.answer_to(broken.attr("participant", "1@lid").attr("id", "other")).await.tag, "ack");
+    assert_eq!(server.answer_to(broken.attr("participant", "1@lid")).await.tag, "ack");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_cannot_be_read_is_not_hidden() {
+    let (world, mut server) = World::online().await;
+    let from = |id, who| node("message", &[("id", id), ("from", who), ("t", "1700000001")]);
+    let enc = |kind| node("enc", &[("type", kind)]).bytes([1, 2, 3]);
+    let trace = ["900000000002@lid them: "];
+
+    // Only the phone gets the photo.
+    let withheld = from("V1", ANN_LID).nodes([node("unavailable", &[("type", "view_once")])]);
+    assert_eq!(server.answer_to(withheld).await.tag, "ack");
+    assert_eq!(world.heard(), trace);
+    server.answer_to(from("U1", ANN_LID).nodes([enc("new kind")])).await;
+    assert_eq!(world.heard(), trace);
+
+    // As long as we ask for it, it may still come.
+    let hide = |node: Node| node.attr("decrypt-fail", "hide"); // a reaction, for example
+    let (first, second) = (vec![hide(enc("msg"))], vec![enc("msg"), hide(Node::new("meta"))]);
+    let cases = [("B1", vec![enc("msg")], &trace[..]), ("H1", first, &[]), ("H2", second, &[])];
+    for (id, parts, shown) in cases {
+        let broken = from(id, ANN_LID).nodes(parts);
+        for _ in 1..=5 {
+            assert_eq!(server.answer_to(broken.clone()).await.get("type"), Some("retry"));
+        }
+        assert!(world.heard().is_empty());
+        assert_eq!(server.answer_to(broken).await.tag, "ack");
+        assert_eq!(world.heard(), shown);
+    }
+
+    // Not from a chat between two people.
+    server.answer_to(from("P1", "99@lid").attr("category", "peer")).await;
+    server.answer_to(from("G1", "123@g.us").attr("participant", ANN_LID)).await;
+    assert!(world.heard().is_empty());
+
+    // Not acknowledged until the app has saved it.
+    world.app.full.store(true, Relaxed);
+    server.send(from("V2", ANN_LID).nodes([Node::new("unavailable")]));
+    world.until(|state| state.connection == Connection::Offline).await;
+    assert!(server.from_client.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]
 async fn follows_a_person_from_the_phone_number_to_the_lid() {
     let (world, mut server) = World::online().await;
-    world.heard();
     server.answer_to(world.ann.writes("A1", ANN, &text("by number"))).await;
     server.answer_to(world.ann.writes("A2", ANN_LID, &text("by lid")).attr("sender_pn", ANN)).await;
     server.answer_to(world.ann.writes("A3", ANN, &text("by number again"))).await;
@@ -583,17 +622,15 @@ async fn follows_a_person_from_the_phone_number_to_the_lid() {
 #[tokio::test(start_paused = true)]
 async fn groups_and_housekeeping_stay_out_of_the_chats() {
     let (world, mut server) = World::online().await;
-    world.heard();
     // The first group message sets up the session, and brings a key that we cannot use yet.
-    let key = SenderKeyDistributionMessage::default();
-    let key = Message { sender_key_distribution_message: Some(key), ..Message::default() };
+    let key = Message { sender_key_distribution_message: Some(Ignored {}), ..Message::default() };
     let mut group = world.ann.writes("G1", "123@g.us", &key).attr("participant", ANN_LID);
     let secret = node("enc", &[("type", "skmsg")]).bytes([9; 40]);
     group = group.clone().nodes([group.children()[0].clone(), secret.clone()]);
     let receipt = server.answer_to(group.clone()).await;
     assert_eq!((receipt.tag.as_str(), receipt.get("participant")), ("receipt", Some(ANN_LID)));
     // Because it was read, we can write back on the same session.
-    let sent = world.sends(&mut server, "hi").await;
+    let sent = world.sends(&mut server, ANN_LID, "hi").await;
     let copy = sent.child("participants").unwrap().all("to").next().unwrap().child("enc").unwrap().clone();
     assert_eq!((copy.get("type"), world.ann.opens(&copy)), (Some("msg"), text("hi")));
 
@@ -617,18 +654,22 @@ async fn groups_and_housekeeping_stay_out_of_the_chats() {
 #[tokio::test(start_paused = true)]
 async fn shows_messages_from_broadcast_lists_and_damaged_ones() {
     let (world, mut server) = World::online().await;
-    world.heard();
     let list = world.ann.writes("L1", "1700000000@broadcast", &text("new address")).attr("participant", ANN_LID);
     let receipt = server.answer_to(list).await;
     assert_eq!((receipt.get("type"), receipt.get("participant")), (Some("inactive"), Some(ANN_LID)));
     let status = world.ann.writes("L2", "status@broadcast", &text("my day")).attr("participant", ANN_LID);
     assert_eq!(server.answer_to(status).await.get("class"), Some("status"));
+    // A business hosted by Meta writes from a server of its own, and is still that person.
+    let hosted = [("participant", "15550002222:99@hosted"), ("participant_lid", ANN_LID), ("t", "1")];
+    server.answer_to(node("message", &[&[("id", "H1"), ("from", "1700000000@broadcast")], &hosted[..]].concat())).await;
+    assert!(world.app.people.lock().unwrap().contains(&(jid(ANN), jid(ANN_LID))));
     // Encrypted correctly, but not a message. The app gets an empty one, which it shows as unsupported.
     let (kind, bytes) = world.ann.keys.encrypt(&jid(MY_LID), &[0xff, 0xff, 1]).unwrap();
     let damaged = Node::new("enc").attr("v", 2).attr("type", kind.as_str()).bytes(bytes);
     let damaged = node("message", &[("id", "D1"), ("from", ANN_LID), ("t", "1700000001")]).nodes([damaged]);
     assert_eq!(server.answer_to(damaged).await.get("type"), Some("inactive"));
-    assert_eq!(world.heard(), ["1700000000@broadcast them: new address", "900000000002@lid them: "]);
+    let empty = "1700000000@broadcast them: "; // H1 has no content
+    assert_eq!(world.heard(), ["1700000000@broadcast them: new address", empty, "900000000002@lid them: "]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -670,7 +711,6 @@ async fn catches_up_batch_by_batch() {
 #[tokio::test(start_paused = true)]
 async fn answers_everything_and_survives_nonsense() {
     let (mut world, mut server) = World::online().await;
-    world.heard();
     for tag in ["receipt", "notification", "call"] {
         let ack = server.answer_to(node(tag, &[("id", "1"), ("from", ANN_LID), ("type", "new")])).await;
         assert_eq!((ack.tag.as_str(), ack.get("class"), ack.get("to")), ("ack", Some(tag), Some(ANN_LID)));
@@ -759,43 +799,32 @@ async fn asks_for_devices_only_when_needed() {
     let (sent, ()) = join!(world.say("one"), first);
     sent.unwrap();
 
-    // Ann's laptop still has no keys. Her list of devices is known.
-    for (seconds, asks) in [(200, false), (101, true)] {
-        sleep(Duration::from_secs(seconds)).await;
+    let say_again = async |server: &mut Server, asks: bool| {
         let next = async {
             let question = server.next().await;
             assert_eq!(is_question(&question), asks);
             server.send(world.look_up(&question).unwrap());
-            let message = world.serve(&mut server).await;
+            let message = world.serve(server).await;
             server.send(accepted(&message));
         };
         join!(world.say("again"), next).0.unwrap();
+    };
+    // Ann's laptop still has no keys. Her list of devices is known.
+    for (seconds, asks) in [(200, false), (101, true)] {
+        sleep(Duration::from_secs(seconds)).await;
+        say_again(&mut server, asks).await;
     }
     // The server may name her by phone number while we know only her LID.
     let changed = node("notification", &[("id", "N"), ("from", ANN), ("type", "devices")]);
     server.answer_to(changed.nodes([Node::new("update")])).await;
-    let next = async {
-        let question = server.next().await;
-        assert!(is_question(&question));
-        server.send(world.look_up(&question).unwrap());
-        let message = world.serve(&mut server).await;
-        server.send(accepted(&message));
-    };
-    join!(world.say("after the change"), next).0.unwrap();
+    say_again(&mut server, true).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn sends_by_phone_number_on_the_session_of_the_lid() {
     let (world, mut server) = World::online().await;
     server.answer_to(world.ann.writes("A1", ANN_LID, &text("hello"))).await;
-    let sending = world.link.send(jid(ANN), text("hi"));
-    let accept = async {
-        let message = world.serve(&mut server).await;
-        server.send(accepted(&message));
-        message
-    };
-    let (id, sent) = join!(sending, accept);
-    id.unwrap();
+    let sent = world.sends(&mut server, ANN, "hi").await;
     let copies: Vec<_> = sent.child("participants").unwrap().all("to").collect();
     let to: Vec<_> = copies.iter().map(|to| to.get("jid").unwrap()).collect();
     assert_eq!(to, [ANN, "911234567890@s.whatsapp.net"], "all of one kind");
@@ -807,16 +836,27 @@ async fn sends_by_phone_number_on_the_session_of_the_lid() {
 #[tokio::test(start_paused = true)]
 async fn writes_to_ourselves() {
     let (world, mut server) = World::online().await;
-    let sending = world.link.send(jid("99@lid"), text("note"));
-    let accept = async {
-        let message = world.serve(&mut server).await;
-        server.send(accepted(&message));
-        message
-    };
-    let (id, sent) = join!(sending, accept);
-    id.unwrap();
+    let sent = world.sends(&mut server, "99@lid", "note").await;
     assert_eq!(sent.child("participants").unwrap().children().len(), 1);
     assert_eq!(world.phone.reads("99@lid", &sent).device_sent_message.unwrap().destination_jid(), "99@lid");
+}
+
+#[tokio::test(start_paused = true)]
+async fn news_about_devices_does_not_fail_a_send_under_way() {
+    let (world, mut server) = World::online().await;
+    world.sends(&mut server, "99@lid", "note to self").await; // from now on we know our own devices, but not Ann's
+    let serve = async {
+        for question in ["usync", "key"] {
+            let asked = server.next().await;
+            assert!(asked.child(question).is_some(), "{asked:?}");
+            let news = node("notification", &[("id", question), ("from", "777@lid"), ("type", "devices")]);
+            server.answer_to(news).await;
+            server.send(world.look_up(&asked).unwrap());
+        }
+        let message = world.serve(&mut server).await;
+        server.send(accepted(&message));
+    };
+    join!(world.say("x"), serve).0.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -841,6 +881,7 @@ async fn a_failed_send_says_what_happened() {
             }
         };
         let (sent, ()) = join!(world.say("x"), answer);
+        assert_eq!(unconfirmed(&sent), None);
         let why = why(sent);
         assert!(why.starts_with("the message was not sent") && why.contains(reason), "{why}");
         server.quiet().await;
@@ -852,7 +893,9 @@ async fn a_failed_send_says_what_happened() {
             let message = world.serve(&mut server).await;
             server.send(accepted(&message).attr("error", code));
         };
-        assert!(why(join!(world.say("x"), refuse).0).contains(hint));
+        let sent = join!(world.say("x"), refuse).0;
+        assert_eq!(unconfirmed(&sent), None);
+        assert!(why(sent).contains(hint));
     }
 
     // Whoever wanted it has given up before the message went out.
@@ -869,8 +912,9 @@ async fn a_failed_send_says_what_happened() {
     assert!(why(world.say("x").await).contains("not sent: WhatsApp did not answer in time"));
     assert_eq!(start.elapsed().as_secs(), 30);
     server.expect("iq").await;
-    let sent = join!(world.say("x"), world.serve(&mut server)).0;
-    assert!(why(sent).contains("unknown whether the message was delivered"));
+    let (sent, message) = join!(world.say("x"), world.serve(&mut server));
+    assert_eq!(unconfirmed(&sent), message.get("id"));
+    assert!(why(sent).contains("did not answer in time. It is unknown whether the message was delivered"));
 
     // The connection goes away, before and after the message went out.
     server.answer_to(node("notification", &[("id", "N"), ("from", ANN_LID), ("type", "devices")])).await;
@@ -888,7 +932,8 @@ async fn a_failed_send_says_what_happened() {
         message
     };
     let (sent, message) = join!(world.say("x"), drop_it);
-    assert!(why(sent).contains("unknown whether the message was delivered"));
+    assert_eq!(unconfirmed(&sent), message.get("id"));
+    assert!(why(sent).contains("was lost. It is unknown whether the message was delivered"));
     assert!(why(world.say("x").await).contains("not connected"));
 
     let mut server = world.connection().await;
@@ -903,7 +948,7 @@ async fn a_failed_send_says_what_happened() {
 #[tokio::test(start_paused = true)]
 async fn sends_again_when_asked() {
     let (world, mut server) = World::online().await;
-    let sent = world.sends(&mut server, "hi").await;
+    let sent = world.sends(&mut server, ANN_LID, "hi").await;
     let id = sent.get("id").unwrap();
     let retry = |count: u32, from: &str, id: &str| {
         let retry = Node::new("retry").attr("count", count).attr("id", id);
@@ -986,7 +1031,8 @@ async fn each_end_has_its_own_consequence() {
     let failure = |reason| node("failure", &[("reason", reason)]);
     let replaced = Node::new("stream:error").nodes([node("conflict", &[("type", "replaced")])]);
     let downgrade = Node::new("ib").nodes([Node::new("downgrade_webclient")]);
-    for (end, code) in [(failure("403"), 403), (failure("405"), 405), (downgrade, 411), (replaced, 440)] {
+    let refused = ["402", "403", "405", "406"].map(|code| (failure(code), code));
+    for (end, code) in refused.into_iter().chain([(downgrade, "411"), (replaced, "440")]) {
         let mut world = World::new(true);
         world.connection().await.send(end);
         let state = world.until(|state| state.connection == Connection::Offline).await;
@@ -1023,6 +1069,24 @@ async fn each_end_has_its_own_consequence() {
     assert!(start.elapsed().as_secs_f64() < 0.1);
     world.connection().await;
     assert!((30..45).contains(&silent.since.elapsed().as_secs()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn waits_until_a_ban_is_over() {
+    let mut world = World::new(true);
+    let server = world.connection().await;
+    let start = Instant::now();
+    server.send(node("failure", &[("reason", "402"), ("code", "101"), ("expire", "7200")]));
+    world.until(|state| state.connection == Connection::Offline).await;
+    // Every use of a tool wakes the client, and each login during a ban could make it worse.
+    world.link.wake();
+    world.no_connection().await;
+    world.link.wake();
+    assert!(why(world.say("x").await).contains("not connected to WhatsApp (WhatsApp banned this account until"));
+    sleep(Duration::from_secs(3500)).await;
+    world.connection().await.welcome(800).await;
+    assert_eq!(start.elapsed().as_secs(), 7200);
+    world.until(|state| state.connection == Connection::Open).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1063,7 +1127,6 @@ async fn stops_quickly_while_writing_hangs() {
 #[tokio::test(start_paused = true)]
 async fn a_bug_does_not_end_the_client() {
     let (mut world, server) = World::online().await;
-    world.heard();
     world.app.panics.store(true, Relaxed);
     let hello = world.ann.writes("A1", ANN_LID, &text("hello"));
     server.send(hello.clone());
@@ -1100,23 +1163,8 @@ fn a_laptop_that_slept_checks_the_connection_at_once() {
 #[tokio::test]
 #[ignore = "needs the internet"]
 async fn live_shows_a_qr() {
-    struct Nobody;
-    impl Inbox for Nobody {
-        fn linked(&self, _: &Jid, _: Option<&Jid>) -> Result<()> {
-            Ok(())
-        }
-        fn same_person(&self, _: &Jid, _: &Jid) -> Result<()> {
-            Ok(())
-        }
-        fn message(&self, _: &Envelope, _: &Message) -> Result<()> {
-            Ok(())
-        }
-        fn sent_before(&self, _: &Jid, _: &str) -> Option<Message> {
-            None
-        }
-    }
     let folder = tempfile::tempdir().unwrap();
-    let link = start(&folder.path().join("keys.db"), Arc::new(Nobody)).unwrap();
+    let link = start(&folder.path().join("keys.db"), Arc::new(App::default())).unwrap();
     let shown = async {
         while link.state().qr.is_none() {
             sleep(Duration::from_millis(50)).await;

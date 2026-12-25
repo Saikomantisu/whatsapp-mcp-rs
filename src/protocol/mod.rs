@@ -1,4 +1,4 @@
-//! WhatsApp Web's protocol, written from scratch. Only the encryption primitives come from libraries.
+//! WhatsApp Web's protocol, written from scratch. Only the encryption comes from libraries.
 pub mod client;
 pub mod codec;
 pub mod devices;

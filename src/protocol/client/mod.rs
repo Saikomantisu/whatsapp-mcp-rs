@@ -10,17 +10,17 @@ use super::{
     jid::Jid,
     keys::{Device, Keys},
     message::Envelope,
-    node::Node,
     pairing,
     proto::Message,
-    socket::{self, Receiver, Sender},
+    socket::{self, Socket, Wire},
 };
 use anyhow::{Context, Result, anyhow};
+use chrono::Local;
 use futures_util::{FutureExt, future::BoxFuture};
 use live::Live;
 use send::{DeviceLists, Recent, Tally};
 use std::{
-    fs,
+    fmt, fs,
     future::pending,
     io::ErrorKind,
     panic::AssertUnwindSafe,
@@ -40,6 +40,7 @@ use tokio::{
 const STOP_LIMIT: Duration = Duration::from_secs(3);
 /// Between two attempts to connect, before jitter.
 const LONGEST_PAUSE: Duration = Duration::from_secs(24);
+const ON_THE_PHONE: &str = "open WhatsApp on the phone to see why";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Connection {
@@ -61,12 +62,28 @@ pub struct State {
     pub detail: Option<String>,
 }
 
+/// `Link::send` failed after the message had left: `error.downcast_ref::<Unconfirmed>()`. It may arrive all the same.
+#[derive(Debug)]
+pub struct Unconfirmed {
+    pub id: String,
+    pub why: &'static str,
+}
+
+impl fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let advice = "It is unknown whether the message was delivered, even if it shows in the chat here. \
+            Do not send it again unless the user has checked the chat on their phone";
+        write!(f, "{}. {advice}", self.why)
+    }
+}
+
 /// What the app needs from the connection. A trait so that tests can use a fake.
 pub trait Link: Send + Sync {
     fn state(&self) -> State;
     /// Connects again if the client gave up, for example because no one scanned the QR codes in time.
     fn wake(&self);
-    /// Sends to one person and returns the message id once the server has accepted it.
+    /// Sends to one person and returns the message id once the server has accepted it. Fails with `Unconfirmed` when
+    /// the message left but the server never answered. After any other error, it was not sent.
     fn send(&self, to: Jid, message: Message) -> BoxFuture<'_, Result<String>>;
     /// The address of a phone number (digits only), or None when it is not on WhatsApp.
     fn find_number(&self, digits: String) -> BoxFuture<'_, Result<Option<Jid>>>;
@@ -102,8 +119,8 @@ fn launch(path: &Path, inbox: Arc<dyn Inbox>, network: impl Network) -> Result<H
         commands: received,
         attempt: 0,
         live: Live::new(),
-        devices: DeviceLists::new(),
-        sent: Recent::new(),
+        devices: DeviceLists::default(),
+        sent: Recent::default(),
         asked: Tally::default(),
         resent: Tally::default(),
         state,
@@ -118,32 +135,13 @@ trait Network: Send + Sync + 'static {
     fn connect(&self, device: Device) -> impl Future<Output = Result<Self::Wire>> + Send;
 }
 
-/// One open connection. `recv` may be cancelled. It returns None once the server has closed the connection.
-trait Wire: Send {
-    fn send(&mut self, node: &Node) -> impl Future<Output = Result<()>> + Send;
-    fn recv(&mut self) -> impl Future<Output = Result<Option<Node>>> + Send;
-    fn close(&mut self) -> impl Future<Output = ()> + Send;
-}
-
 struct WhatsApp;
 
 impl Network for WhatsApp {
-    type Wire = (Sender, Receiver);
+    type Wire = Socket;
     async fn connect(&self, device: Device) -> Result<Self::Wire> {
         let payload = device.me.as_ref().map_or_else(|| pairing::registration(&device), pairing::login);
         socket::connect(&device.noise, &payload, device.routing.as_deref()).await
-    }
-}
-
-impl Wire for (Sender, Receiver) {
-    async fn send(&mut self, node: &Node) -> Result<()> {
-        self.0.send(node).await
-    }
-    async fn recv(&mut self) -> Result<Option<Node>> {
-        self.1.recv().await
-    }
-    async fn close(&mut self) {
-        self.0.close().await;
     }
 }
 
@@ -210,6 +208,8 @@ enum End {
     LoggedOut,
     /// Trying again cannot help until someone asks for it.
     GiveUp(String),
+    /// Trying again could make it worse until this much time has passed, no matter who asks.
+    Banned(Duration),
     Lost(String),
 }
 
@@ -249,18 +249,25 @@ struct Client {
 impl Client {
     async fn run(mut self, network: impl Network) {
         loop {
-            let pause = match self.connection(&network).await {
+            let end = self.connection(&network).await;
+            let can_wake = !matches!(end, End::Banned(_));
+            let pause = match end {
                 End::Stop => return,
                 End::Restart if self.attempt == 0 => Some(Duration::ZERO),
                 End::Restart => self.offline("WhatsApp asked for a new connection again", Some(pause(self.attempt))),
                 End::LoggedOut => self.start_over(),
                 End::GiveUp(detail) => self.offline(&detail, None),
+                End::Banned(left) => {
+                    let end = (Local::now() + left).format("%Y-%m-%d %H:%M");
+                    let detail = format!("WhatsApp banned this account until {end} (402), {ON_THE_PHONE}");
+                    self.offline(&detail, Some(left))
+                }
                 End::Lost(detail) => self.offline(&detail, Some(pause(self.attempt))),
             };
             self.attempt = self.attempt.saturating_add(1);
             let waited = match pause {
                 Some(pause) if pause.is_zero() => continue,
-                Some(pause) => self.meanwhile(sleep(pause), true).await,
+                Some(pause) => self.meanwhile(sleep(pause), can_wake).await,
                 None => self.meanwhile(pending(), true).await,
             };
             if waited == Err(End::Stop) {
@@ -280,7 +287,6 @@ impl Client {
         self.live = Live::new();
         let talk = AssertUnwindSafe(self.talk(&mut wire)).catch_unwind().await;
         let end = talk.unwrap_or_else(|_| End::Lost("something went wrong inside the connection".into()));
-        self.live.open = false;
         self.state.send_modify(|state| *state = State { detail: state.detail.take(), ..State::default() });
         self.drop_requests();
         if end == End::Stop {
@@ -344,7 +350,7 @@ impl Client {
         // The old file closes after the new one opened. SQLite sees that it was deleted, and spares the new side files.
         self.keys = Keys::open(&self.path)?;
         self.device = self.keys.device()?;
-        (self.devices, self.sent) = (DeviceLists::new(), Recent::new());
+        (self.devices, self.sent) = (DeviceLists::default(), Recent::default());
         Ok(())
     }
 }

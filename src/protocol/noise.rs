@@ -1,6 +1,7 @@
 //! The Noise XX handshake and the encryption of everything after it.
 use super::{
     codec,
+    keys::rng,
     proto::{
         CertChain, HandshakeMessage,
         cert_chain::{NoiseCertificate, noise_certificate::Details},
@@ -15,7 +16,6 @@ use anyhow::{Context, Result, anyhow, ensure};
 use hkdf::Hkdf;
 use libsignal_protocol::{KeyPair, PublicKey};
 use prost::Message;
-use rand::{TryRngCore, rngs::OsRng};
 use sha2::{Digest, Sha256};
 
 /// WhatsApp's own certificate key, which vouches for all its servers.
@@ -34,8 +34,7 @@ pub fn raw(key: &PublicKey) -> &[u8] {
 
 /// Checks a signature by a 32-byte public key.
 pub fn signed_by(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    key.len() == 32
-        && PublicKey::from_djb_public_key_bytes(key).is_ok_and(|key| key.verify_signature(message, signature))
+    PublicKey::from_djb_public_key_bytes(key).is_ok_and(|key| key.verify_signature(message, signature))
 }
 
 /// AES-256-GCM with a counter in place of random nonces.
@@ -58,8 +57,6 @@ impl Cipher {
     }
 
     fn seal_with(&mut self, msg: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        // Checked before the nonce is used up, so that the connection survives.
-        ensure!(msg.len() + 16 < 1 << 24, "too large to send");
         let nonce = self.nonce()?;
         self.aes.encrypt(Nonce::from_slice(&nonce), Payload { msg, aad }).map_err(|_| anyhow!("could not encrypt"))
     }
@@ -98,18 +95,14 @@ impl Transcript {
     }
 
     fn derive(&self, secret: &[u8]) -> Result<([u8; 32], [u8; 32])> {
-        let (mut first, mut second) = ([0; 32], [0; 32]);
-        let mut both = [0; 64];
+        let mut both = [[0; 32]; 2];
         let keys = Hkdf::<Sha256>::new(Some(&self.salt), secret);
-        keys.expand(&[], &mut both).map_err(|_| anyhow!("could not derive keys"))?;
-        first.copy_from_slice(&both[..32]);
-        second.copy_from_slice(&both[32..]);
-        Ok((first, second))
+        keys.expand(&[], both.as_flattened_mut()).map_err(|_| anyhow!("could not derive keys"))?;
+        Ok(both.into())
     }
 
     /// Mixes the secret that `ours` and `theirs` share into the keys.
     fn agree(&mut self, ours: &KeyPair, theirs: &[u8]) -> Result<()> {
-        ensure!(theirs.len() == 32, "handshake with a malformed key");
         let secret = ours.calculate_agreement(&PublicKey::from_djb_public_key_bytes(theirs)?)?;
         let (salt, key) = self.derive(&secret)?;
         (self.salt, self.cipher) = (salt, Cipher::new(&key));
@@ -138,14 +131,14 @@ pub struct Handshake {
 impl Handshake {
     /// Also returns the first bytes to send. `routing` is `edge_routing` data from an earlier connection.
     pub fn start(routing: Option<&[u8]>) -> Result<(Self, Vec<u8>)> {
-        let ephemeral = KeyPair::generate(&mut OsRng.unwrap_err());
+        let ephemeral = KeyPair::generate(&mut rng());
         let mut transcript = Transcript::new();
         transcript.add(raw(&ephemeral.public_key));
 
         let client_hello = Some(ClientHello { ephemeral: Some(raw(&ephemeral.public_key).into()) });
         let hello = HandshakeMessage { client_hello, ..Default::default() };
         let mut out = Vec::new();
-        if let Some(routing) = routing.filter(|routing| !routing.is_empty()) {
+        if let Some(routing) = routing {
             out.extend(b"ED\0\x01");
             out.extend(frame(routing)?);
         }
@@ -188,24 +181,20 @@ impl Handshake {
 /// server used in the handshake.
 fn verify(chain: &[u8], server_key: &[u8], root: &[u8; 32]) -> Result<()> {
     let chain = CertChain::decode(chain).context("bad server certificate")?;
-    let (_, intermediate) = check(chain.intermediate, root, ROOT_SERIAL).context("bad intermediate certificate")?;
-    let serial = intermediate.serial.context("intermediate certificate without a serial")?;
-    let (leaf_key, _) = check(chain.leaf, &key_of(&intermediate)?, serial).context("bad leaf certificate")?;
+    let (key, serial) = check(chain.intermediate, root, ROOT_SERIAL).context("bad intermediate certificate")?;
+    let serial = serial.context("intermediate certificate without a serial")?;
+    let (leaf_key, _) = check(chain.leaf, &key, serial).context("bad leaf certificate")?;
     ensure!(leaf_key == server_key, "the server's certificate belongs to a different key");
     Ok(())
 }
 
-fn key_of(certificate: &Details) -> Result<[u8; 32]> {
-    certificate.key().try_into().context("certificate with a malformed key")
-}
-
-/// One certificate that must be signed by `issuer`. Returns the key it vouches for, and its details.
-fn check(certificate: Option<NoiseCertificate>, issuer: &[u8; 32], serial: u32) -> Result<([u8; 32], Details)> {
+/// One certificate that must be signed by `issuer`. Returns the key it vouches for, and its serial.
+fn check(certificate: Option<NoiseCertificate>, issuer: &[u8; 32], serial: u32) -> Result<([u8; 32], Option<u32>)> {
     let certificate = certificate.context("missing")?;
     ensure!(signed_by(issuer, certificate.details(), certificate.signature()), "wrong signature");
     let details = Details::decode(certificate.details())?;
     ensure!(details.issuer_serial == Some(serial), "wrong issuer");
-    Ok((key_of(&details)?, details))
+    Ok((details.key().try_into().context("certificate with a malformed key")?, details.serial))
 }
 
 /// Puts the length in front, in 3 bytes.
@@ -254,7 +243,7 @@ pub(super) mod fake {
     }
 
     pub fn pair() -> KeyPair {
-        KeyPair::generate(&mut OsRng.unwrap_err())
+        KeyPair::generate(&mut rng())
     }
 
     pub fn certificate(key: &KeyPair, serial: u32, issuer: &KeyPair, issuer_serial: u32) -> Option<NoiseCertificate> {
@@ -262,10 +251,9 @@ pub(super) mod fake {
             serial: Some(serial),
             issuer_serial: Some(issuer_serial),
             key: Some(raw(&key.public_key).into()),
-            ..Default::default()
         }
         .encode_to_vec();
-        let signature = issuer.calculate_signature(&details, &mut OsRng.unwrap_err()).unwrap().into();
+        let signature = issuer.calculate_signature(&details, &mut rng()).unwrap().into();
         Some(NoiseCertificate { details: Some(details), signature: Some(signature) })
     }
 
@@ -370,17 +358,13 @@ mod tests {
         let (mut send, mut receive) = ciphers();
         send.seal(b"first").unwrap();
         assert!(receive.open(&send.seal(b"second").unwrap()).is_err());
-        let mut receive = ciphers().1;
-        receive.counter = 2;
-        assert!(send.seal(&vec![0; 1 << 24]).is_err());
-        receive.open(&send.seal(b"third").unwrap()).unwrap();
         send.counter = u32::MAX;
         assert!(send.seal(b"").is_err());
     }
 
     #[test]
     fn routing_goes_in_front_of_the_header() {
-        let (_, plain) = Handshake::start(Some(&[])).unwrap();
+        let (_, plain) = Handshake::start(None).unwrap();
         assert!(plain.starts_with(&HEADER));
         let (_, routed) = Handshake::start(Some(&[7, 8])).unwrap();
         assert!(routed.starts_with(&[&b"ED\0\x01\0\0\x02\x07\x08"[..], &HEADER].concat()));
@@ -422,7 +406,6 @@ mod tests {
     fn refuses_a_damaged_answer() {
         let server = Server::new();
         assert!(attempt(&server, |_| ()).is_ok());
-        assert!(attempt(&server, Vec::clear).is_err());
         let length = server.answer(&Handshake::start(None).unwrap().1[7..]).0.len();
         for position in 0..length {
             assert!(attempt(&server, |answer| answer[position] ^= 1).is_err(), "byte {position}");

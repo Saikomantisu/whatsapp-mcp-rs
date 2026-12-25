@@ -12,9 +12,9 @@ use std::{
 };
 
 /// Without `fullfsync`, macOS leaves the last writes in the drive's cache, where a power cut loses them.
-const SETTINGS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
+pub const SETTINGS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;";
 
-/// `prekey.state`: 0 is new, 1 was offered to the server, 2 is published. `name` is an address without its device.
+/// `prekey.state`: 1 was offered to the server, 2 is published. `name` is an address without its device.
 /// `person` holds the LID of every phone number we know it for.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS device (
@@ -24,9 +24,16 @@ CREATE TABLE IF NOT EXISTS device (
 CREATE TABLE IF NOT EXISTS prekey (id INTEGER PRIMARY KEY, record BLOB NOT NULL, state INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS session (
     name TEXT NOT NULL, device INTEGER NOT NULL, record BLOB NOT NULL, PRIMARY KEY (name, device));
-CREATE TABLE IF NOT EXISTS identity (
-    name TEXT NOT NULL, device INTEGER NOT NULL, key BLOB NOT NULL, PRIMARY KEY (name, device));
 CREATE TABLE IF NOT EXISTS person (phone TEXT PRIMARY KEY, lid TEXT NOT NULL);";
+
+/// Puts sessions where `Keys::address` looks for them. Earlier versions kept those with devices hosted by Meta under
+/// names of their own, and left some under a number whose LID was known.
+const TIDY: &str = "
+UPDATE OR IGNORE session SET name = replace(name, '@hosted.lid', '@lid') WHERE name LIKE '%@hosted.lid';
+UPDATE OR IGNORE session SET name = replace(name, '@hosted', '@s.whatsapp.net') WHERE name LIKE '%@hosted';
+UPDATE OR IGNORE session SET name = (SELECT lid FROM person WHERE phone = name)
+    WHERE name IN (SELECT phone FROM person);
+DELETE FROM session WHERE name IN (SELECT phone FROM person);";
 
 /// Who this device is. Created once, then filled in when it gets linked.
 #[derive(Clone)]
@@ -50,7 +57,7 @@ pub struct Device {
 }
 
 impl Device {
-    fn generate() -> Result<Self> {
+    pub(super) fn generate() -> Result<Self> {
         let identity = KeyPair::generate(&mut rng());
         let signed_prekey = KeyPair::generate(&mut rng());
         let signature = identity.calculate_signature(&signed_prekey.public_key.serialize(), &mut rng())?;
@@ -113,6 +120,7 @@ impl Keys {
         keys.db.execute_batch(SETTINGS).with_context(|| format!("cannot use the keys file {shown}"))?;
         keys.tx(|| {
             keys.db.execute_batch(SCHEMA)?;
+            keys.db.execute_batch(TIDY)?;
             let exists = keys.db.query_row("SELECT count(*) FROM device", [], |row| row.get::<_, bool>(0))?;
             if exists { Ok(()) } else { keys.save_device(&Device::generate()?) }
         })?;
@@ -280,12 +288,5 @@ mod tests {
         .unwrap();
         assert_eq!(count(&keys), 1, "an inner error undoes only the inner part");
         assert!(keys.db.is_autocommit());
-    }
-
-    #[test]
-    fn can_move_to_another_thread() {
-        let folder = tempfile::tempdir().unwrap();
-        let keys = Keys::open(&folder.path().join("keys.db")).unwrap();
-        std::thread::spawn(move || keys.device().unwrap()).join().unwrap();
     }
 }

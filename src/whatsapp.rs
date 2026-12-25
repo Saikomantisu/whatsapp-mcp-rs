@@ -2,14 +2,14 @@
 use crate::{
     describe::quotable,
     protocol::{
-        client::{Connection, Inbox, Link},
+        client::{Connection, Inbox, Link, Unconfirmed},
         jid::Jid,
         message::{Envelope, person},
         proto::{ContextInfo, Message, message::ExtendedTextMessage},
     },
     store::{Found, Incoming, Store},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use image::{ImageFormat, Luma};
 use qrcode::QrCode;
 use serde::Serialize;
@@ -25,7 +25,7 @@ use tokio::time::{sleep, timeout};
 const PATIENCE: Duration = Duration::from_secs(10);
 const HOW: &str = "On the phone: WhatsApp > Settings > Linked devices > Link a device, then scan this QR. It changes about every 20 seconds.";
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Status {
     Connected { account: Option<String>, chats: i64, messages: i64 },
@@ -39,8 +39,7 @@ pub struct Sent {
 }
 
 /// The store, shared by the tools and the connection that fills it.
-#[derive(Clone)]
-struct Shared(Arc<Mutex<Store>>);
+struct Shared(Mutex<Store>);
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Store> {
@@ -60,11 +59,6 @@ impl Inbox for Shared {
         let Envelope { from_me, id, ts, .. } = envelope;
         let Some(chat) = &envelope.one_to_one() else { return Ok(()) };
         let (sender, store) = (&person(&envelope.sender), self.lock());
-        for (known, other) in [(chat, &envelope.chat_alt), (sender, &envelope.sender_alt)] {
-            if let Some(other) = other {
-                store.learn(known, other)?;
-            }
-        }
         let push_name = envelope.push_name.as_deref();
         store.message(&Incoming { chat, sender, from_me: *from_me, id, ts: *ts, push_name, message })
     }
@@ -74,7 +68,7 @@ impl Inbox for Shared {
 }
 
 pub struct WhatsApp {
-    store: Shared,
+    store: Arc<Shared>,
     link: Arc<dyn Link>,
     dir: PathBuf,
 }
@@ -87,6 +81,12 @@ async fn until(done: impl Fn() -> bool) {
         }
     };
     let _ = timeout(PATIENCE, waiting).await;
+}
+
+/// What to add to a list of people that stops at `limit`.
+pub fn not_shown(found: usize, limit: usize) -> Option<String> {
+    let more = found.checked_sub(limit).filter(|more| *more > 0)?;
+    Some(format!("{more} more not shown. A longer name or number narrows it down."))
 }
 
 /// A QR code as a PNG picture.
@@ -104,8 +104,8 @@ impl WhatsApp {
         store: Store,
         connect: impl FnOnce(&Path, Arc<dyn Inbox>) -> Result<Arc<dyn Link>>,
     ) -> Result<Arc<Self>> {
-        let store = Shared(Arc::new(Mutex::new(store)));
-        let link = connect(&dir.join("keys.db"), Arc::new(store.clone()))?;
+        let store = Arc::new(Shared(Mutex::new(store)));
+        let link = connect(&dir.join("keys.db"), store.clone())?;
         Ok(Arc::new(Self { store, link, dir: dir.into() }))
     }
     pub async fn stop(&self) {
@@ -131,18 +131,16 @@ impl WhatsApp {
         }
         until(|| self.open() || self.qr().is_some()).await;
         let state = self.link.state();
-        let qr = state.qr.filter(|_| state.connection != Connection::Open);
-        self.save_qr(qr.as_deref())?;
+        self.save_qr(state.qr.as_deref())?;
         if state.connection == Connection::Open {
             let store = self.store();
             let account = store.me()?.map(|me| store.phone(&me)).transpose()?.flatten();
             return Ok(Status::Connected { account, chats: store.count_chats()?, messages: store.count_messages()? });
         }
-        if qr.is_some() {
+        if state.qr.is_some() {
             return Ok(Status::NeedsLogin { how: HOW, qr_image: self.dir.join("qr.png") });
         }
-        let fallback = if state.connection == Connection::Offline { "disconnected" } else { "connecting" };
-        Ok(Status::Offline { detail: state.detail.unwrap_or_else(|| fallback.into()) })
+        Ok(Status::Offline { detail: state.detail.unwrap_or_else(|| "connecting".into()) })
     }
 
     /// Keeps the current QR code on disk: the picture for people, the text for `whatsapp-mcp login`.
@@ -167,7 +165,9 @@ impl WhatsApp {
             Status::NeedsLogin { .. } => {
                 bail!("WhatsApp is not linked yet. Call the status tool and have the user scan the QR code.")
             }
-            Status::Offline { detail } => bail!("WhatsApp is not connected ({detail}). Try again shortly."),
+            Status::Offline { detail } => {
+                bail!("WhatsApp is not connected ({detail}). Unless that says otherwise, try again shortly.")
+            }
         }
     }
 
@@ -230,7 +230,7 @@ impl WhatsApp {
         }
         // The name comes last and in quotes, so that a chosen one cannot look like another line of the list.
         let line = |one: &Found| format!("- {} {} {:?}", one.jid, one.phone.as_deref().unwrap_or_default(), one.name);
-        let list: Vec<_> = found.iter().take(10).map(line).collect();
+        let list: Vec<_> = found.iter().take(10).map(line).chain(not_shown(found.len(), 10)).collect();
         bail!("\"{who}\" is not one exact match. Ask the user which one, then pass its jid:\n{}", list.join("\n"))
     }
 
@@ -256,33 +256,49 @@ impl WhatsApp {
         if jid.is_group() {
             bail!("{} is a group. Sending to groups does not work yet, only to one person.", self.store().name(&jid)?);
         }
-        let message = match reply_to {
-            None => Message { conversation: Some(text.into()), ..Message::default() },
-            Some(id) => self.reply(&jid, text, id)?,
+        let message = self.compose(&jid, text, reply_to)?;
+        let (id, unconfirmed) = match self.link.send(jid.clone(), message.clone()).await {
+            Ok(id) => (id, None),
+            // It may have arrived, so the chat has to show it.
+            Err(error) => match error.downcast::<Unconfirmed>() {
+                Ok(error) => (error.id.clone(), Some(error)),
+                Err(error) => return Err(error),
+            },
         };
-        let id = self.link.send(jid.clone(), message.clone()).await?;
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let sent =
             Incoming { chat: &jid, sender: &jid, from_me: true, id: &id, ts, push_name: None, message: &message };
-        let stored = self.store().message(&sent);
-        if let Err(error) = stored {
+        let store = self.store();
+        // Our clock may be behind that of the server, so the time of the message does not say what was read.
+        if let Err(error) = store.message(&sent).and_then(|()| store.mark_read(&jid)) {
             // It did go out: reporting a failure would make the model send it twice.
             eprintln!("could not store a sent message: {error:#}");
         }
-        Ok(Sent { jid, id })
+        // Sending can bring up the person's LID, and their name is under that one then.
+        let jid = store.canon(&jid).unwrap_or(jid);
+        unconfirmed.map_or(Ok(Sent { jid, id }), |error| Err(anyhow!(error)))
     }
 
-    fn reply(&self, chat: &Jid, text: &str, to: &str) -> Result<Message> {
+    fn compose(&self, chat: &Jid, text: &str, reply_to: Option<&str>) -> Result<Message> {
         let store = self.store();
-        let original = store.original(to, chat)?;
-        // The author is named the way the chat itself is addressed.
-        let phone = if chat.is_lid() { None } else { store.phone_jid(&original.sender)? };
-        let context = ContextInfo {
-            stanza_id: Some(to.into()),
-            participant: Some(phone.unwrap_or(original.sender).to_string()),
-            quoted_message: Some(quotable(&original.message).into()),
+        let timer = store.timer(chat)?;
+        if reply_to.is_none() && timer.is_none() {
+            return Ok(Message { conversation: Some(text.into()), ..Message::default() });
+        }
+        // Each message says itself when it disappears.
+        let mut context = ContextInfo {
+            expiration: timer.map(|(seconds, _)| seconds),
+            ephemeral_setting_timestamp: timer.map(|(_, since)| since).filter(|since| *since > 0),
             ..ContextInfo::default()
         };
+        if let Some(id) = reply_to {
+            let original = store.original(id, chat)?;
+            // The author is named the way the chat itself is addressed.
+            let phone = if chat.is_lid() { None } else { store.phone_jid(&original.sender)? };
+            context.stanza_id = Some(id.into());
+            context.participant = Some(phone.unwrap_or(original.sender).to_string());
+            context.quoted_message = Some(quotable(&original.message).into());
+        }
         let body = ExtendedTextMessage { text: Some(text.into()), context_info: Some(context.into()) };
         Ok(Message { extended_text_message: Some(body.into()), ..Message::default() })
     }
@@ -293,8 +309,10 @@ pub mod tests {
     use super::*;
     use crate::{
         protocol::client::State,
-        store::tests::{BOSS, GROUP, LID, PN, arrive, jid, reply, seeded, text},
+        store::tests::{BOSS, GROUP, LID, PN, arrive, jid, name_group, recorded, recorded_bytes, reply, seeded, text},
     };
+    use anyhow::Error;
+    use prost::Message as _;
     use futures_util::future::{BoxFuture, FutureExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
@@ -305,6 +323,10 @@ pub mod tests {
         pub state: Mutex<State>,
         pub sent: Mutex<Vec<(Jid, Message)>>,
         pub woken: AtomicUsize,
+        /// What the next message fails with.
+        pub failure: Mutex<Option<Error>>,
+        /// Happens in the middle of the next send.
+        pub meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Link for FakeLink {
@@ -315,10 +337,14 @@ pub mod tests {
             self.woken.fetch_add(1, Ordering::Relaxed);
         }
         fn send(&self, to: Jid, message: Message) -> BoxFuture<'_, Result<String>> {
+            if let Some(happens) = self.meanwhile.lock().unwrap().take() {
+                happens();
+            }
             let mut sent = self.sent.lock().unwrap();
             sent.push((to, message));
             let id = format!("S{}", sent.len() + 1); // counts from S2, like the recording of version 1
-            async { Ok(id) }.boxed()
+            let failure = self.failure.lock().unwrap().take();
+            async { failure.map_or(Ok(id), Err) }.boxed()
         }
         fn find_number(&self, digits: String) -> BoxFuture<'_, Result<Option<Jid>>> {
             let found = (!digits.starts_with("911111")).then(|| Jid::new(&digits, "s.whatsapp.net", 0));
@@ -353,7 +379,6 @@ pub mod tests {
             sender_alt: None,
             push_name: Some(push_name.into()),
             ts: 1001,
-            offline: false,
             payloads: vec![],
         }
     }
@@ -385,19 +410,58 @@ pub mod tests {
         assert!(refused.contains(PN) && refused.contains(BOSS) && !refused.contains("Work"), "{refused}");
 
         // The same digits without the country code belong to someone else.
-        for local in ["9000000001", "90000 00009"] {
+        for (local, why) in [("9000000001", "not one exact match"), ("90000 00009", "country code")] {
             let refused = refusal(wa.send(local, "x", None)).await;
-            assert!(refused.contains("not one exact match") || refused.contains("country code"), "{refused}");
+            assert!(refused.contains(why), "{refused}");
         }
         assert_eq!(wa.resolve("9000000001", false).await.unwrap(), jid(PN));
         assert_eq!(wa.resolve("+9000000001", false).await.unwrap(), jid("9000000001@s.whatsapp.net"));
 
-        wa.store().name_group(&jid(GROUP), "Team").unwrap();
-        assert!(refusal(wa.send("Team", "x", None)).await.contains("group"));
+        name_group(&wa.store(), &jid(GROUP), "Team");
+        assert!(refusal(wa.send("Team", "x", None)).await.contains("Team is a group."));
         assert!(link.sent.lock().unwrap().is_empty());
 
         assert_eq!(wa.send(BOSS, "by jid", None).await.unwrap().jid, jid(BOSS));
         assert_eq!(*link.sent.lock().unwrap(), [(jid(BOSS), text("by jid"))]);
+    }
+
+    #[tokio::test]
+    async fn what_is_sent_disappears_like_the_rest_of_the_chat() {
+        let (_dir, wa, link, inbox) = app(seeded(), ONLINE);
+        let sent = || link.sent.lock().unwrap().pop().unwrap().1;
+        inbox.message(&envelope("B", PN, "P"), &recorded("timers", "week")).unwrap();
+        wa.send("Priya", "hi", None).await.unwrap();
+        assert_eq!(sent(), recorded("timers", "week"));
+        wa.send("Priya", "yes", Some("B")).await.unwrap();
+        let context = *sent().extended_text_message.unwrap().context_info.unwrap();
+        assert_eq!((context.expiration, context.ephemeral_setting_timestamp), (Some(604_800), Some(900)));
+        assert_eq!(context.stanza_id.as_deref(), Some("B"));
+
+        wa.send(BOSS, "hi", None).await.unwrap();
+        assert_eq!(sent(), text("hi"), "another chat");
+        inbox.message(&envelope("C", PN, "P"), &recorded("timers", "setToOff")).unwrap();
+        wa.send("Priya", "hi", None).await.unwrap();
+        assert_eq!(sent(), text("hi"), "the timer was turned off");
+    }
+
+    #[tokio::test]
+    async fn a_quote_keeps_what_a_phone_shows_of_the_original() {
+        let (_dir, wa, link, inbox) = app(seeded(), ONLINE);
+        for name in ["photo", "video", "voice", "document", "place", "contact"] {
+            inbox.message(&envelope(name, PN, "P"), &recorded("quotes", name)).unwrap();
+            wa.send("Priya", "ok", Some(name)).await.unwrap();
+            let sent = link.sent.lock().unwrap().pop().unwrap().1;
+            let quoted = sent.extended_text_message.unwrap().context_info.unwrap().quoted_message.unwrap();
+            assert_eq!(quoted.encode_to_vec(), recorded_bytes("quotes", name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_person_whose_lid_comes_up_while_sending_is_still_named() {
+        let (_dir, wa, link, inbox) = app(seeded(), ONLINE);
+        *link.meanwhile.lock().unwrap() = Some(Box::new(move || inbox.same_person(&jid(LID), &jid(PN)).unwrap()));
+        let sent = wa.send("Priya", "hi", None).await.unwrap();
+        assert_eq!((&sent.jid, &*wa.store().name(&sent.jid).unwrap()), (&jid(LID), "Priya"));
     }
 
     #[tokio::test]
@@ -417,15 +481,38 @@ pub mod tests {
         assert_eq!(inbox.sent_before(&jid(PN), "B"), None);
 
         arrive(&wa.store(), "Z", (BOSS, BOSS), 1, &text("x"));
-        assert!(refusal(wa.send("Priya", "yes", Some("Z"))).await.contains("in that chat"));
+        assert!(refusal(wa.send("Priya", "yes", Some("Z"))).await.contains("No message with id Z in that chat."));
+    }
+
+    #[tokio::test]
+    async fn answering_marks_the_chat_as_read_even_if_our_clock_is_slow() {
+        let (_dir, wa, ..) = app(seeded(), ONLINE);
+        arrive(&wa.store(), "B", (PN, PN), 4_000_000_000, &text("from the future"));
+        assert_eq!(wa.store().chats(None, true, 9).unwrap()[0].unread, 2);
+        wa.send("Priya", "ok", None).await.unwrap();
+        assert!(wa.store().chats(None, true, 9).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_that_may_have_gone_out_is_stored() {
+        let (_dir, wa, link, inbox) = app(seeded(), ONLINE);
+        *link.failure.lock().unwrap() = Some(anyhow!("the message was not sent: no keys"));
+        assert!(refusal(wa.send("Priya", "never left", None)).await.contains("no keys"));
+        assert_eq!(wa.store().count_messages().unwrap(), 1);
+
+        *link.failure.lock().unwrap() = Some(anyhow!(Unconfirmed { id: "U".into(), why: "no answer" }));
+        let refused = refusal(wa.send("Priya", "maybe", None)).await;
+        assert!(refused.contains("unknown") && refused.contains("Do not send it again"), "{refused}");
+        assert_eq!(wa.store().count_messages().unwrap(), 2);
+        // Also after a restart, for a device that got the message but could not read it.
+        assert_eq!(inbox.sent_before(&jid(PN), "U"), Some(text("maybe")));
     }
 
     #[tokio::test]
     async fn arriving_messages_connect_both_addresses_of_a_person() {
         let (_dir, wa, _, inbox) = app(seeded(), ONLINE);
-        let other = Some(jid(PN));
-        let from_lid = Envelope { chat_alt: other.clone(), sender_alt: other, ..envelope("B", LID, "P") };
-        inbox.message(&from_lid, &text("second")).unwrap();
+        inbox.same_person(&jid(LID), &jid(PN)).unwrap();
+        inbox.message(&envelope("B", LID, "P"), &text("second")).unwrap();
         assert_eq!(wa.resolve("Priya", true).await.unwrap(), jid(LID));
         assert_eq!(wa.store().count_chats().unwrap(), 1);
         inbox.linked(&jid("447000000000:2@s.whatsapp.net"), None).unwrap();

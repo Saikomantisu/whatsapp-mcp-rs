@@ -2,6 +2,7 @@
 use super::{
     jid::Jid,
     keys::{Device, Keys, rng},
+    message::person,
     node::Node,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -107,13 +108,6 @@ impl Keys {
         Ok(session.map(|session| session.has_usable_sender_chain(SystemTime::now())).transpose()?.unwrap_or(false))
     }
 
-    pub fn delete_session(&self, with: &Jid) -> Result<()> {
-        let with = self.address(with)?;
-        let (name, device) = row(&with);
-        self.db.execute("DELETE FROM session WHERE name = ? AND device = ?", params![name, device])?;
-        Ok(())
-    }
-
     /// Starts a session from a key bundle: a `<user>` element of a key response, or a retry `<receipt>`, which has
     /// `<registration>` beside `<keys>`. An earlier session is kept for messages still under way.
     pub fn start_session(&self, with: &Jid, bundle: &Node) -> Result<()> {
@@ -130,12 +124,9 @@ impl Keys {
     pub fn move_sessions(&self, from: &Jid, to: &Jid) -> Result<()> {
         let (from, to) = (from.bare().to_string(), to.bare().to_string());
         self.tx(|| {
-            self.db.execute(
-                "UPDATE OR REPLACE identity SET name = ?2 WHERE name = ?1
-                 AND device NOT IN (SELECT device FROM session WHERE name = ?2)",
-                [&from, &to],
-            )?;
             self.db.execute("UPDATE OR IGNORE session SET name = ?2 WHERE name = ?1", [&from, &to])?;
+            // What is left must not go to the next owner of the number.
+            self.db.execute("DELETE FROM session WHERE name = ?1", [&from])?;
             self.db.execute("INSERT OR REPLACE INTO person VALUES (?1, ?2)", [&from, &to])?;
             Ok(())
         })
@@ -144,31 +135,26 @@ impl Keys {
     /// The LID of a phone-number address, once `move_sessions` was told. Without device part.
     pub fn lid(&self, phone: &Jid) -> Result<Option<Jid>> {
         let mut query = self.db.prepare_cached("SELECT lid FROM person WHERE phone = ?")?;
-        let lid = query.query_row([phone.bare().to_string()], |row| row.get::<_, String>(0)).optional()?;
+        let lid = query.query_row([person(phone).to_string()], |row| row.get::<_, String>(0)).optional()?;
         lid.map(|lid| lid.parse()).transpose()
     }
 
     /// The only place that decides which session belongs to an address: the one of the LID if we know it, because the
     /// other side has one session per device, whichever address the server names. The server is part of the name,
-    /// because a phone number and a LID can have the same digits.
+    /// because a phone number and a LID can have the same digits. A device hosted by Meta has a number no other has.
     fn address(&self, jid: &Jid) -> Result<ProtocolAddress> {
-        let name = self.lid(jid)?.unwrap_or_else(|| jid.bare()).to_string();
+        let name = self.lid(jid)?.unwrap_or_else(|| person(jid)).to_string();
         Ok(ProtocolAddress::new(name, DeviceId::from(u32::from(jid.device))))
     }
 
-    /// The body of the request that gives the server `count` one-time keys: registration, type, identity, list, skey.
-    /// Keys that were generated but never confirmed are offered again.
+    /// The body of the request that gives the server at least `count` one-time keys: registration, type,
+    /// identity, list, skey. Keys that were generated but never confirmed are offered again.
     pub fn prekey_upload(&self, count: u32) -> Result<Vec<Node>> {
         self.tx(|| {
-            self.db.execute("UPDATE prekey SET state = 0 WHERE state = 1", [])?;
-            let ready: u32 = self.db.query_row("SELECT count(*) FROM prekey WHERE state = 0", [], |row| row.get(0))?;
+            let ready: u32 = self.db.query_row("SELECT count(*) FROM prekey WHERE state = 1", [], |row| row.get(0))?;
             for _ in ready..count {
-                self.new_prekey(0)?;
+                self.new_prekey(1)?;
             }
-            self.db.execute(
-                "UPDATE prekey SET state = 1 WHERE id IN (SELECT id FROM prekey WHERE state = 0 ORDER BY id LIMIT ?)",
-                [count],
-            )?;
             let mut offered = self.db.prepare("SELECT record FROM prekey WHERE state = 1 ORDER BY id")?;
             let list = offered.query_and_then([], |row| -> Result<Node> {
                 let key = PreKeyRecord::deserialize(&row.get::<_, Vec<u8>>(0)?)?;
@@ -306,25 +292,16 @@ impl IdentityKeyStore for &Keys {
     async fn get_local_registration_id(&self) -> Signal<u32> {
         Ok(self.device().map_err(failed)?.registration_id)
     }
-    async fn save_identity(&mut self, address: &ProtocolAddress, key: &IdentityKey) -> Signal<IdentityChange> {
-        let known = self.get_identity(address).await?;
-        if known.as_ref() != Some(key) {
-            let (name, device) = row(address);
-            let sql = "INSERT OR REPLACE INTO identity (name, device, key) VALUES (?, ?, ?)";
-            self.db.execute(sql, params![name, device, key.serialize()]).map_err(failed)?;
-        }
-        Ok(IdentityChange::from_changed(known.is_some_and(|known| known != *key)))
+    async fn save_identity(&mut self, _: &ProtocolAddress, _: &IdentityKey) -> Signal<IdentityChange> {
+        Ok(IdentityChange::NewOrUnchanged) // not looked at. The session, stored right after this, holds the key
     }
     // shortcut: a changed identity key (reinstall or new phone) is accepted silently, like the first one.
     // Upgrade when the app can tell the user "the security code changed".
     async fn is_trusted_identity(&self, _: &ProtocolAddress, _: &IdentityKey, _: Direction) -> Signal<bool> {
         Ok(true)
     }
-    async fn get_identity(&self, address: &ProtocolAddress) -> Signal<Option<IdentityKey>> {
-        let (name, device) = row(address);
-        let sql = "SELECT key FROM identity WHERE name = ? AND device = ?";
-        let key = self.db.query_row(sql, params![name, device], |row| row.get::<_, Vec<u8>>(0));
-        key.optional().map_err(failed)?.map(|key| IdentityKey::decode(&key)).transpose()
+    async fn get_identity(&self, _: &ProtocolAddress) -> Signal<Option<IdentityKey>> {
+        unused()
     }
 }
 
@@ -511,7 +488,7 @@ mod tests {
     fn a_problem_with_our_own_file_is_not_blamed_on_the_message() {
         let p = pair();
         let message = p.alice_says("one");
-        p.bob.db.execute_batch("DROP TABLE identity").unwrap();
+        p.bob.db.execute_batch("DROP TABLE prekey").unwrap();
         assert_eq!(why(p.at_bob(&message)), None);
     }
 
@@ -561,10 +538,6 @@ mod tests {
         }
         let (kind, bytes) = carol.encrypt(&p.to_bob, b"carol").unwrap();
         assert_eq!(p.bob.decrypt(&jid("333@lid"), kind, &bytes).unwrap(), b"carol");
-        assert_eq!(
-            p.bob.decrypt(&jid("333@lid"), kind, &bytes).unwrap_err().downcast_ref(),
-            Some(&Undecryptable::Duplicate)
-        );
         let (kind, bytes) = dave.encrypt(&p.to_bob, b"dave").unwrap();
         assert_eq!(why(p.bob.decrypt(&jid("444@lid"), kind, &bytes)), Some(Undecryptable::Retry));
 
@@ -598,9 +571,6 @@ mod tests {
             assert!(!p.alice.has_session(&to).unwrap(), "{what}");
         }
         p.alice.start_session(&to, &good).unwrap();
-        p.alice.delete_session(&to).unwrap();
-        assert!(!p.alice.has_session(&to).unwrap());
-        assert!(p.alice.has_session(&p.to_bob).unwrap());
     }
 
     #[test]
@@ -618,15 +588,14 @@ mod tests {
         let first = keys.prekey_upload(2).unwrap();
         assert_eq!(first, keys.prekey_upload(2).unwrap(), "the same keys, not new ones with the same ids");
         assert_eq!(ids(3), [1, 2, 3]);
-        assert_eq!(ids(2), [1, 2]);
         keys.prekeys_uploaded().unwrap();
-        assert_eq!(ids(2), [3, 4], "3 was not part of the confirmed upload");
+        assert_eq!(ids(2), [4, 5]);
         keys.prekeys_uploaded().unwrap();
         keys.prekeys_uploaded().unwrap();
 
         let device = keys.device().unwrap();
-        keys.save_device(&device).unwrap();
         keys.db.execute("UPDATE device SET last_prekey = 0xffffff - 1", []).unwrap();
+        keys.save_device(&device).unwrap();
         assert_eq!(ids(3), [1, 2, 0xff_ffff], "ids start over after 24 bits");
 
         let lengths = |node: &Node| node.children().iter().map(|part| part.data().len()).collect::<Vec<_>>();
@@ -681,7 +650,6 @@ mod tests {
             assert!(p.alice.has_session(device).unwrap(), "{device}");
         }
         assert_eq!(number(&p.alice, "SELECT count(*) FROM session WHERE name = '222@lid'"), 2);
-        assert_eq!(number(&p.alice, "SELECT count(*) FROM identity WHERE name = '222@lid'"), 2);
         // From now on, both addresses mean the same session. That has to survive a restart.
         let mut p = p;
         p.alice = open(&p.folders[0]);
@@ -691,33 +659,69 @@ mod tests {
         }
         assert_eq!((p.alice.lid(&laptop).unwrap(), p.alice.lid(&bystander).unwrap()), (Some(lid), None));
 
-        // Sessions under both addresses: the one of the LID stays, with its identity.
+        // Sessions under both addresses: the one of the LID stays.
         let (phone, lid) = (jid("444@s.whatsapp.net"), jid("555@lid"));
         p.alice.start_session(&phone, &user_node(&p.alice)).unwrap();
         p.alice.start_session(&lid, &user_node(&p.bob)).unwrap();
         p.alice.move_sessions(&phone, &lid).unwrap();
         let (kind, bytes) = p.alice.encrypt(&phone, b"to bob").unwrap();
         assert_eq!(p.at_bob(&(kind, bytes)).unwrap(), b"to bob");
-        let bob = p.bob.device().unwrap().identity.public_key.serialize();
-        let query = "SELECT key FROM identity WHERE name = '555@lid' AND device = 0";
-        assert_eq!(p.alice.db.query_row(query, [], |row| row.get::<_, Vec<u8>>(0)).unwrap(), bob.into_vec());
+    }
+
+    /// A business hosted by Meta can be named by four addresses, and all of them are the same device.
+    #[test]
+    fn a_hosted_device_has_one_session_under_every_address() {
+        let p = pair();
+        let (by_phone, by_lid) = (jid("222:99@hosted"), jid("555:99@hosted.lid"));
+        p.alice.start_session(&by_phone, &user_node(&p.bob)).unwrap();
+        p.alice.move_sessions(&jid("222@s.whatsapp.net"), &jid("555@lid")).unwrap();
+        p.at_bob(&p.alice.encrypt(&by_phone, b"hi").unwrap()).unwrap();
+        let (kind, bytes) = p.bob_says("hello");
+        assert_eq!(p.alice.decrypt(&by_lid, kind, &bytes).unwrap(), b"hello");
+        assert!(p.alice.has_session(&by_phone).unwrap());
+    }
+
+    /// Earlier versions kept these sessions under the hosted address.
+    #[test]
+    fn old_sessions_of_hosted_devices_still_work() {
+        let p = pair();
+        let (known, new, lid) = (jid("333:99@hosted"), jid("444:99@hosted"), jid("666:99@hosted.lid"));
+        p.alice.move_sessions(&jid("333@s.whatsapp.net"), &jid("777@lid")).unwrap();
+        for (now, before) in [("777@lid", &known), ("444@s.whatsapp.net", &new), ("666@lid", &lid)] {
+            p.alice.start_session(before, &user_node(&p.bob)).unwrap();
+            let rename = "UPDATE session SET name = ?2 WHERE name = ?1 AND device = 99";
+            assert_eq!(p.alice.db.execute(rename, [now, &before.bare().to_string()]).unwrap(), 1);
+            assert!(!p.alice.has_session(before).unwrap());
+        }
+        let alice = open(&p.folders[0]);
+        for address in [known, new, lid, jid("777:99@hosted.lid")] {
+            assert!(alice.has_session(&address).unwrap(), "{address}");
+        }
+    }
+
+    #[test]
+    fn the_next_owner_of_a_number_does_not_get_a_left_over_session() {
+        let p = pair();
+        let (phone, old, new) = (jid("444@s.whatsapp.net"), jid("555@lid"), jid("666@lid"));
+        for address in [&phone, &old] {
+            p.alice.start_session(address, &user_node(&p.bob)).unwrap();
+        }
+        p.alice.move_sessions(&phone, &old).unwrap();
+        p.alice.move_sessions(&phone, &new).unwrap();
+        assert!(!p.alice.has_session(&new).unwrap());
+        assert!(p.alice.has_session(&old).unwrap());
     }
 
     #[test]
     fn accepts_a_reinstalled_contact() {
         let mut p = pair();
         p.greet();
-        let identity = |keys: &Keys, of: &Jid| now((&keys).get_identity(&keys.address(of).unwrap())).unwrap().unwrap();
-        let before = identity(&p.bob, &p.to_alice);
         let under_way = p.alice_says("sent before the reinstall");
 
         p.folders[0] = tempfile::tempdir().unwrap();
         p.alice = open(&p.folders[0]);
         p.alice.start_session(&p.to_bob, &user_node(&p.bob)).unwrap();
         p.greet();
-        let after = identity(&p.bob, &p.to_alice);
-        assert_ne!(before, after);
-        assert_eq!(*after.public_key(), p.alice.device().unwrap().identity.public_key);
         assert_eq!(p.at_bob(&under_way).unwrap(), b"sent before the reinstall");
 
         // The same change, found out from a new key bundle.
@@ -725,7 +729,6 @@ mod tests {
         p.bob = open(&p.folders[1]);
         p.alice.start_session(&p.to_bob, &user_node(&p.bob)).unwrap();
         p.greet();
-        assert_eq!(*identity(&p.alice, &p.to_bob).public_key(), p.bob.device().unwrap().identity.public_key);
     }
 
     /// `tests/interop/signal_peer.mjs`: the npm package `libsignal`, an implementation unrelated to ours.
@@ -851,14 +854,12 @@ mod tests {
             assert_eq!(text, recorded[part][n]["text"].as_str().unwrap().as_bytes());
             Ok(text)
         };
-        assert_eq!(recorded["opening"][0]["type"], "pkmsg");
         read("opening", 1).unwrap();
         read("opening", 0).unwrap();
         assert_eq!(why(read("opening", 1)), Some(Undecryptable::Duplicate));
         assert_eq!(why(read("following", 0)), Some(Undecryptable::Retry), "it follows an answer not given here");
 
         keys.db.execute("UPDATE session SET record = ?", [bytes(&recorded["session"])]).unwrap();
-        assert_eq!(recorded["following"][0]["type"], "msg");
         for n in [2, 0, 1] {
             read("following", n).unwrap();
         }

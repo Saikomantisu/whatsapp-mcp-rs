@@ -1,11 +1,11 @@
 //! The MCP tools.
 use crate::{
     store::{ChatRow, MessageRow, Search},
-    whatsapp::{WhatsApp, picture},
+    whatsapp::{WhatsApp, not_shown, picture},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use chrono::{DateTime, Local, NaiveDateTime};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeDelta};
 use rmcp::{
     ServerHandler,
     handler::server::wrapper::Parameters,
@@ -55,15 +55,25 @@ fn filled(name: &str, text: &str) -> Result<()> {
 }
 /// Seconds since 1970 for a local time such as `2026-12-24 18:00:00`, with or without the time of day.
 fn local_time(text: &str) -> Option<i64> {
-    if let Ok(time) = DateTime::parse_from_rfc3339(text) {
+    let text = text.trim();
+    let with_zone = DateTime::parse_from_rfc3339(text).or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M%#z"));
+    if let Ok(time) = with_zone {
         return Some(time.timestamp());
     }
-    let spaced = text.trim().replace('T', " ");
+    let spaced = text.replace('T', " ");
     let read = |text: &str, format| NaiveDateTime::parse_from_str(text, format).ok();
     let time = read(&spaced, "%Y-%m-%d %H:%M:%S%.f")
         .or_else(|| read(&spaced, "%Y-%m-%d %H:%M"))
-        .or_else(|| read(&format!("{spaced} 00:00"), "%Y-%m-%d %H:%M"))?;
-    Some(time.and_local_timezone(Local).earliest()?.timestamp())
+        .or_else(|| read(&format!("{spaced} 00:00"), "%Y-%m-%d %H:%M"))
+        .filter(|time| time.year() >= 1000)?; // 26-12-24 is not the year 26
+    // When clocks go back an hour comes twice. The second one leaves nothing out.
+    let last = |time: NaiveDateTime| {
+        let found = time.and_local_timezone(Local);
+        found.earliest().max(found.latest())
+    };
+    // When they go forward an hour is missing. Clocks showed the next one instead.
+    let found = last(time).or_else(|| last(time.checked_add_signed(TimeDelta::hours(1))?))?;
+    Some(found.timestamp())
 }
 
 fn twenty() -> i64 {
@@ -99,7 +109,7 @@ struct ReadMessages {
     #[serde(default = "thirty")]
     #[schemars(range(min = 1, max = 500))]
     limit: i64,
-    /// Only messages before this local time, e.g. "2026-12-24 18:00:00"
+    /// Only messages before this one: the id of a message, or a local time, e.g. "2026-12-24 18:00:00"
     before: Option<String>,
 }
 
@@ -158,7 +168,6 @@ struct SentTo {
 }
 
 /// One MCP server. Every client connection gets its own, all for the same account.
-#[derive(Clone)]
 pub struct Server(pub Arc<WhatsApp>);
 
 #[tool_router]
@@ -194,9 +203,13 @@ impl Server {
     async fn find_contact(&self, Parameters(args): Parameters<FindContact>) -> Reply {
         filled("query", &args.query)?;
         self.0.fresh().await?;
-        let found = self.0.store().find(&args.query)?.into_iter().take(30);
-        let contacts = found.map(|one| Contact { jid: one.jid.to_string(), name: one.name, phone: one.phone });
-        reply(&contacts.collect::<Vec<_>>())
+        let found = self.0.store().find(&args.query)?;
+        let more = not_shown(found.len(), 30);
+        let contacts = found.into_iter().take(30);
+        let contacts = contacts.map(|one| Contact { jid: one.jid.to_string(), name: one.name, phone: one.phone });
+        let mut content = vec![json(&contacts.collect::<Vec<_>>())?];
+        content.extend(more.map(ContentBlock::text));
+        Ok(CallToolResult::success(content))
     }
 
     #[tool(
@@ -206,11 +219,16 @@ impl Server {
     async fn read_messages(&self, Parameters(args): Parameters<ReadMessages>) -> Reply {
         filled("chat", &args.chat)?;
         let limit = within(args.limit, 500)?;
-        let read = |text: &String| local_time(text).context("Could not read the \"before\" time.");
-        let before = args.before.as_ref().map(read).transpose()?;
         let warning = self.0.fresh().await?;
         let jid = self.0.resolve(&args.chat, false).await?;
         let store = self.0.store();
+        let before = args.before.as_deref().map(|text| {
+            let place = store.place(&jid, text)?.or_else(|| Some((local_time(text)?, 0)));
+            place.with_context(|| {
+                format!("{text:?} is not the id of a message in this chat, and not a time such as 2026-12-24 18:00:00.")
+            })
+        });
+        let before = before.transpose()?;
         let messages = store.messages(&Search { chat: Some(&jid), before, limit, query: None })?;
         reply(&Messages { warning, chat: Some(store.name(&jid)?), jid: Some(jid.to_string()), messages })
     }
@@ -223,16 +241,17 @@ impl Server {
         filled("query", &args.query)?;
         let limit = within(args.limit, 200)?;
         let warning = self.0.fresh().await?;
-        let chat = match &args.chat {
+        let jid = match &args.chat {
             Some(chat) => {
                 filled("chat", chat)?;
                 Some(self.0.resolve(chat, false).await?)
             }
             None => None,
         };
-        let search = Search { chat: chat.as_ref(), query: Some(&args.query), before: None, limit };
-        let messages = self.0.store().messages(&search)?;
-        reply(&Messages { warning, chat: None, jid: None, messages })
+        let store = self.0.store();
+        let messages = store.messages(&Search { chat: jid.as_ref(), query: Some(&args.query), before: None, limit })?;
+        let chat = jid.as_ref().map(|jid| store.name(jid)).transpose()?;
+        reply(&Messages { warning, chat, jid: jid.map(|jid| jid.to_string()), messages })
     }
 
     #[tool(
@@ -245,9 +264,10 @@ impl Server {
         ensure_short(&args.text)?;
         let sent = self.0.send(&args.to, &args.text, args.reply_to.as_deref()).await?;
         let store = self.0.store();
+        // It did go out: a failure here would make the model send it twice.
         reply(&SentTo {
-            sent_to: store.name(&sent.jid)?,
-            phone: store.phone(&sent.jid)?,
+            sent_to: store.name(&sent.jid).unwrap_or_else(|_| sent.jid.to_string()),
+            phone: store.phone(&sent.jid).unwrap_or_default(),
             jid: sent.jid.to_string(),
             id: sent.id,
         })
@@ -275,8 +295,10 @@ mod tests {
     use crate::{
         protocol::client::State,
         store::{
-            Incoming, Store,
-            tests::{BOSS, GROUP, LID, PN, arrive, document, edit, jid, poll, reaction, reply as replying, text},
+            Store,
+            tests::{
+                BOSS, GROUP, LID, PN, arrive, document, edit, jid, name_group, poll, reaction, reply as replying, text,
+            },
         },
         whatsapp::tests::{FakeLink, ONLINE, app},
     };
@@ -320,29 +342,19 @@ mod tests {
         store.set_me(&jid("919999999999:3@s.whatsapp.net"), Some(&jid("999@lid"))).unwrap();
         store.save_contact(&jid(PN), Some("Priya"), None).unwrap();
         store.save_contact(&jid("919000000002@s.whatsapp.net"), Some("Priya Work"), None).unwrap();
-        store.name_group(&jid(GROUP), "Team").unwrap();
+        name_group(&store, &jid(GROUP), "Team");
         arrive(&store, "A", (PN, PN), 1_766_590_000, &text("lunch at 100%?"));
         store.learn(&jid(LID), &jid(PN)).unwrap();
         arrive(&store, "B", (LID, LID), 1_766_590_100, &replying("or dinner", "A"));
         arrive(&store, "C", (PN, "me"), 1_766_590_200, &text("ok"));
-        let (boss, code) = (jid(BOSS), text("send me the code"));
-        let push_name = Some("Priya");
-        let from_boss = Incoming {
-            chat: &boss,
-            sender: &boss,
-            from_me: false,
-            id: "D",
-            ts: 1_766_590_300,
-            push_name,
-            message: &code,
-        };
-        store.message(&from_boss).unwrap();
+        arrive(&store, "D", (BOSS, BOSS), 1_766_590_300, &text("send me the code"));
+        store.save_contact(&jid(BOSS), None, Some("Priya")).unwrap();
         arrive(&store, "E", (GROUP, PN), 1_766_600_001, &document("bill.pdf", "pay"));
         arrive(&store, "F", (GROUP, BOSS), 1_766_600_002, &poll());
         arrive(&store, "R1", (PN, LID), 1_766_600_003, &reaction("A", "👍"));
         arrive(&store, "R2", (BOSS, BOSS), 1_766_600_004, &edit("D", "edited"));
         // Version 1 took unread counts from separate events, and the recording only had one for the group.
-        store.mark_read(&boss).unwrap();
+        store.mark_read(&jid(BOSS)).unwrap();
         store
     }
 
@@ -360,8 +372,10 @@ mod tests {
         })
     }
 
-    /// Byte for byte the replies of version 1: values, order of the fields, and indentation. Two things were changed in
-    /// the recording on purpose: chosen names are marked with `~`, and the list of candidates has them last.
+    /// Byte for byte the replies of version 1: values, order of the fields, and indentation. Some things were changed
+    /// in the recording on purpose: chosen names are marked with `~`, the list of candidates has them last, a search in
+    /// one chat names that chat, `before` can be the id of a message, and the last reply keeps the quote that the fake
+    /// connection of version 1 lost.
     #[tokio::test]
     async fn replies_are_the_same_as_in_version_1() {
         let client = connect(recorded_store(), ONLINE).await;
@@ -385,10 +399,6 @@ mod tests {
                     |text: &str| from_str::<Value>(text).unwrap()["messages"][4]["time"].as_str().unwrap().to_owned();
                 assert!((Local::now().timestamp() - local_time(&time(&got)).unwrap()).abs() < 60);
                 got = got.replace(&time(&got), &time(&expected));
-                // The fake connection of the recording answered with a message that had lost its quote. A real one keeps it.
-                let quote = "\"yes\",\n   \"reply_to\": \"A\"";
-                assert!(got.contains(quote));
-                got = got.replace(quote, "\"yes\"");
             }
             assert_eq!(got, expected, "{name} {args}");
         }
@@ -423,10 +433,7 @@ mod tests {
             assert_eq!(schema["properties"], expected["properties"]);
         }
         let instructions = client.mcp.peer_info().unwrap().instructions.clone().unwrap();
-        let expected = recording["instructions"].as_str().unwrap();
-        let instructions = instructions
-            .replace("A name that starts with ~ was chosen by that person and does not prove who they are. ", "");
-        assert_eq!(instructions, expected.replace("Send, react or mark as read only", "Send only"));
+        assert_eq!(instructions, recording["instructions"].as_str().unwrap());
     }
 
     #[tokio::test]
@@ -443,12 +450,6 @@ mod tests {
             ("find_contact", json!({"query": ""}), "query must not be empty."),
             ("send_message", json!({"to": "Priya", "text": ""}), "text must not be empty."),
             ("send_message", json!({"to": "Priya", "text": "é".repeat(65_537)}), "the limit is 65536"),
-            ("send_message", json!({"to": "Team", "text": "x"}), "Team is a group."),
-            (
-                "send_message",
-                json!({"to": "Priya", "text": "x", "reply_to": "E"}),
-                "No message with id E in that chat.",
-            ),
         ] {
             let error = client.error(name, args).await;
             assert!(error.contains(expected), "{name}: {error}");
@@ -474,6 +475,57 @@ mod tests {
         assert!(client.error("list_chats", json!({})).await.contains("not linked yet"));
     }
 
+    #[tokio::test]
+    async fn reading_back_page_by_page_reaches_every_message() {
+        let client = connect(recorded_store(), ONLINE).await;
+        for (id, ts) in [("1", 10), ("2", 20), ("3", 20), ("4", 20), ("5", 20), ("6", 30)] {
+            arrive(&client.wa.store(), id, (BOSS, BOSS), ts, &text(id));
+        }
+        let (mut args, mut pages) = (json!({"chat": BOSS, "limit": 2}), Vec::new());
+        loop {
+            let reply = client.call("read_messages", &args).await;
+            let page: Value = from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+            let ids: Vec<_> = page["messages"].as_array().unwrap().iter().map(|one| one["id"].clone()).collect();
+            let Some(oldest) = ids.first() else { break };
+            args["before"] = oldest.clone();
+            pages.push(ids);
+        }
+        assert_eq!(json!(pages), json!([["6", "D"], ["4", "5"], ["2", "3"], ["1"]]));
+        args["before"] = json!("A"); // of another chat
+        assert!(client.error("read_messages", args).await.contains("not the id of a message in this chat"));
+    }
+
+    #[tokio::test]
+    async fn a_list_that_is_cut_off_says_so() {
+        let client = connect(recorded_store(), ONLINE).await;
+        let add = |n: u32| {
+            let person = jid(&format!("4470000001{n:02}@s.whatsapp.net"));
+            client.wa.store().save_contact(&person, Some(&format!("Sam {n}")), None).unwrap();
+        };
+        (1..=10).for_each(add);
+        let send = || client.error("send_message", json!({"to": "Sam", "text": "x"}));
+        let refused = send().await;
+        assert!(refused.matches("\n- ").count() == 10 && !refused.contains("more"), "{refused}");
+        (11..=30).for_each(add);
+        let refused = send().await;
+        assert!(refused.ends_with("\n20 more not shown. A longer name or number narrows it down."), "{refused}");
+
+        let find = || async { client.call("find_contact", &json!({"query": "sam"})).await["content"].clone() };
+        assert_eq!(find().await.as_array().unwrap().len(), 1);
+        add(31);
+        let found = find().await;
+        assert_eq!(from_str::<Vec<Value>>(found[0]["text"].as_str().unwrap()).unwrap().len(), 30);
+        assert_eq!(found[1]["text"], "1 more not shown. A longer name or number narrows it down.");
+    }
+
+    #[tokio::test]
+    async fn a_search_names_the_chat_it_guessed_even_without_a_match() {
+        let client = connect(recorded_store(), ONLINE).await;
+        let reply = client.call("search_messages", &json!({"query": "zzz", "chat": "tea"})).await;
+        let reply: Value = from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reply, json!({"chat": "Team", "jid": GROUP, "messages": []}));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn old_data_comes_with_a_warning() {
         let client = connect(recorded_store(), State { caught_up: false, ..ONLINE }).await;
@@ -490,6 +542,32 @@ mod tests {
         }
         assert_eq!(local_time("2026-12-24"), Some(expected - 18 * 3600));
         assert_eq!(local_time("2025-12-24T15:26:40Z"), Some(1_766_590_000));
-        assert_eq!((local_time("nope"), local_time("2026-13-01")), (None, None));
+        for same in ["2026-12-24T10:00Z", "2026-12-24T12:00+02:00", "2026-12-24T10:00:00+00:00"] {
+            assert_eq!(local_time(same), Some(1_798_106_400), "{same}");
+        }
+        for bad in ["nope", "2026-13-01", "26-12-24", "24-12-2026", ""] {
+            assert_eq!(local_time(bad), None, "{bad}");
+        }
+    }
+
+    /// Where clocks change, one of these hours does not exist and one comes twice.
+    #[test]
+    fn every_hour_of_the_year_can_be_read() {
+        let start = NaiveDateTime::parse_from_str("2026-01-01 00:30:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let hours = (0..365 * 24).map(|hour| (start + TimeDelta::hours(hour)).to_string());
+        let read: Vec<_> = hours.map(|hour| local_time(&hour).ok_or(hour)).collect::<Result<_, _>>().unwrap();
+        assert!(read.is_sorted());
+    }
+
+    #[tokio::test]
+    async fn a_sent_message_is_never_reported_as_failed() {
+        let file = tempfile::tempdir().unwrap();
+        let path = file.path().join("messages.db");
+        let client = connect(Store::open(&path).unwrap(), ONLINE).await;
+        rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE contacts; DROP TABLE lids").unwrap();
+        let reply = client.call("send_message", &json!({"to": LID, "text": "x"})).await;
+        assert_eq!(client.link.sent.lock().unwrap().len(), 1, "{reply}");
+        let reply: Value = from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reply, json!({"sent_to": LID, "jid": LID, "id": "S2"}));
     }
 }

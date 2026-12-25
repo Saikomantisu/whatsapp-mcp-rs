@@ -1,20 +1,20 @@
 //! One connection, from the handshake to its end: login, linking, and answering everything that arrives.
 use super::{
-    Client, Command, Connection, End, Reply, Wire, note,
+    Client, Command, Connection, End, ON_THE_PHONE, Reply, Unconfirmed, Wire, note,
     send::{Again, DeviceLists, Parcel},
 };
 use crate::protocol::{
     SERVER,
-    devices::{number_query, number_reply},
+    devices::{number_query, number_reply, request},
     jid::Jid,
     keys::Device,
     message::{
-        Envelope, KEYS_FROM_ATTEMPT, MAX_ATTEMPTS, Payload, ack, handled, history_received, read_envelope,
+        Envelope, KEYS_FROM_ATTEMPT, MAX_ATTEMPTS, Payload, ack, handled, history_received, person, read_envelope,
         retry_request, unpad,
     },
     node::Node,
     pairing,
-    proto::message::protocol_message::Type::HistorySyncNotification,
+    proto::{Message, message::protocol_message::Type::HistorySyncNotification},
     session::Undecryptable,
 };
 use anyhow::{Result, anyhow};
@@ -62,7 +62,6 @@ pub(super) enum Asked {
 }
 
 pub(super) struct Live {
-    pub open: bool,
     /// Sent as soon as the present event is handled.
     pub out: Vec<Node>,
     /// By id, with the time to stop waiting.
@@ -72,7 +71,7 @@ pub(super) struct Live {
     /// The code on screen, and the ones to show after it.
     code: Option<Vec<u8>>,
     codes: VecDeque<Vec<u8>>,
-    /// When the code on screen runs out, or when the server has taken too long to greet us.
+    /// When the code on screen runs out, or when the server has taken too long to greet or restart us.
     limit: Option<Instant>,
     /// Between the start and the end of the queue of missed messages.
     catching_up: bool,
@@ -84,7 +83,6 @@ impl Live {
     pub fn new() -> Self {
         let now = Instant::now();
         Self {
-            open: false,
             out: Vec::new(),
             waiting: HashMap::new(),
             prefix: rand::random(),
@@ -196,7 +194,7 @@ impl Client {
         match command {
             None | Some(Command::Stop) => return Err(End::Stop),
             Some(Command::Wake) => {}
-            Some(command) if !self.live.open => self.refuse(command),
+            Some(command) if self.state.borrow().connection != Connection::Open => self.refuse(command),
             Some(Command::Send(to, message, reply)) => self.send(&to, *message, reply),
             Some(Command::FindNumber(digits, reply)) => {
                 let query = number_query(&digits, &self.live.new_id());
@@ -217,13 +215,12 @@ impl Client {
             }
             self.next_code(NEXT_CODE)?;
         }
-        let late = self.live.waiting.iter().filter(|(_, (until, _))| *until <= now);
-        for id in late.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
-            match self.live.waiting.remove(&id) {
-                Some((_, Asked::PrekeysLater)) => self.count_prekeys(),
-                Some((_, Asked::PrekeyCount | Asked::PrekeyUpload)) => self.prekeys_later(),
-                Some((_, asked)) => fail(asked, "WhatsApp did not answer in time"),
-                None => {}
+        let late: Vec<_> = self.live.waiting.extract_if(|_, (until, _)| *until <= now).collect();
+        for (id, (_, asked)) in late {
+            match asked {
+                Asked::PrekeysLater => self.count_prekeys(),
+                Asked::PrekeyCount | Asked::PrekeyUpload => self.prekeys_later(),
+                asked => fail(id, asked, "WhatsApp did not answer in time"),
             }
         }
         match self.live.pulse.check(now, SystemTime::now()) {
@@ -239,8 +236,8 @@ impl Client {
 
     /// Nothing that was asked will be answered any more.
     pub(super) fn drop_requests(&mut self) {
-        for (_, asked) in mem::take(&mut self.live.waiting).into_values() {
-            fail(asked, "the connection to WhatsApp was lost");
+        for (id, (_, asked)) in mem::take(&mut self.live.waiting) {
+            fail(id, asked, "the connection to WhatsApp was lost");
         }
     }
 
@@ -398,28 +395,33 @@ impl Client {
         self.live.request(request("passive", "set").nodes([Node::new("active")]), ANSWER_LIMIT, Asked::Nothing);
         // As "available", we would silence the notifications on the user's phone.
         self.live.out.push(Node::new("presence").attr("type", "unavailable"));
-        (self.live.open, self.live.limit) = (true, None);
+        self.live.limit = None;
         self.state.send_modify(|state| (state.connection, state.detail) = (Connection::Open, None));
         Ok(())
     }
 
     fn ended(&self, node: &Node) -> End {
         let code = |name| node.get(name).and_then(|code| code.parse::<u32>().ok()).unwrap_or_default();
-        let code = match node.child("conflict") {
+        let reason = match node.child("conflict") {
             Some(conflict) if conflict.get("type") == Some("replaced") => 440,
             Some(_) => 401,
             None if node.tag == "failure" => code("reason"),
             None => code("code"),
         };
-        self.end(code)
+        match code("expire") {
+            left @ 1.. if reason == 402 => End::Banned(Duration::from_secs(left.into())),
+            _ => self.end(reason),
+        }
     }
 
     fn end(&self, code: u32) -> End {
         End::GiveUp(match code {
             515 => return End::Restart,
             401 | 516 if self.device.me.is_some() => return End::LoggedOut,
-            403 => "WhatsApp refuses this account (403), open WhatsApp on the phone to see why".into(),
+            402 => format!("WhatsApp banned this account for a while (402), {ON_THE_PHONE}"),
+            403 => format!("WhatsApp refuses this account (403), {ON_THE_PHONE}"),
             405 => "WhatsApp no longer accepts this version (405), whatsapp-mcp needs an update".into(),
+            406 => format!("WhatsApp banned this account (406), {ON_THE_PHONE}"),
             411 => "WhatsApp says this account cannot have linked devices (411)".into(),
             440 => "another program took over this linked device (440)".into(),
             code => return End::Lost(format!("WhatsApp ended the connection ({code})")),
@@ -462,7 +464,7 @@ impl Client {
         let has = |tag| node.child(tag).is_some();
         match node.get("type") {
             // All of them, because we may know this person only by their other address.
-            Some("devices") => self.devices = DeviceLists::new(),
+            Some("devices") => self.devices = DeviceLists::default(),
             Some("encrypt") if node.get("from") == Some(SERVER) && has("count") => self.upload_prekeys()?,
             // The code on screen stops working. The same one with a new secret is good again.
             Some("companion_reg_refresh")
@@ -493,11 +495,17 @@ impl Client {
         }
         match self.read(&envelope) {
             Ok(history_notice) => {
+                if envelope.payloads.iter().all(|payload| payload.kind.is_none()) {
+                    self.unreadable(node, &envelope)?;
+                }
                 self.live.out.extend(handled(node, &envelope, &self.device));
                 self.live.out.extend(history_notice.then(|| history_received(&envelope)));
             }
             Err(error) if error.downcast_ref::<Undecryptable>().is_some() => {
                 let attempt = self.asked.count(&envelope.id, &envelope.sender);
+                if attempt > MAX_ATTEMPTS {
+                    self.unreadable(node, &envelope)?;
+                }
                 let with_keys = (KEYS_FROM_ATTEMPT..=MAX_ATTEMPTS).contains(&attempt);
                 let keys = with_keys.then(|| self.keys.retry_keys()).transpose()?;
                 self.live.out.extend(retry_request(node, attempt, &self.device, keys));
@@ -505,6 +513,17 @@ impl Client {
             Err(error) => return Err(error.into()),
         }
         Ok(())
+    }
+
+    /// Hands over an empty message, which is shown as one we cannot read. It is about to be acknowledged, and will
+    /// not come again.
+    fn unreadable(&self, node: &Node, envelope: &Envelope) -> Result<()> {
+        // The sender marks what is no message of its own, such as a reaction.
+        let hidden = node.children().iter().any(|part| part.get("decrypt-fail") == Some("hide"));
+        if hidden || envelope.peer || envelope.one_to_one().is_none() {
+            return Ok(());
+        }
+        self.inbox.message(envelope, &Message::default())
     }
 
     /// Decrypts a message and hands it over in one step: when the app cannot save it, it was never decrypted.
@@ -539,7 +558,7 @@ impl Client {
 
     /// Remembers that two addresses are one person. Anything but a phone number and a LID is ignored.
     pub(super) fn learn(&self, a: &Jid, b: &Jid) -> Result<()> {
-        let (a, b) = (a.bare(), b.bare());
+        let (a, b) = (person(a), person(b));
         let (phone, lid) = if a.is_lid() { (b, a) } else { (a, b) };
         if !phone.is_phone() || !lid.is_lid() {
             return Ok(());
@@ -553,21 +572,13 @@ impl Client {
 }
 
 /// Tells whoever is waiting for the answer.
-fn fail(asked: Asked, why: &str) {
+fn fail(id: String, asked: Asked, why: &'static str) {
     match asked {
         Asked::Number(reply) => drop(reply.send(Err(anyhow!("{why}")))),
         Asked::Parcel(parcel) => parcel.fail(&anyhow!("{why}")),
-        Asked::Delivery(reply) => {
-            let advice = "It is unknown whether the message was delivered. Check the chat before sending it again";
-            drop(reply.send(Err(anyhow!("{why}. {advice}"))));
-        }
+        Asked::Delivery(reply) => drop(reply.send(Err(anyhow!(Unconfirmed { id, why })))),
         Asked::Nothing | Asked::PrekeyCount | Asked::PrekeyUpload | Asked::PrekeysLater | Asked::Again(_) => {}
     }
-}
-
-/// A request to the server, still without an id.
-fn request(topic: &str, kind: &str) -> Node {
-    Node::new("iq").attr("to", SERVER).attr("type", kind).attr("xmlns", topic)
 }
 
 fn result(iq: &Node) -> Node {

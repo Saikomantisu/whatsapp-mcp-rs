@@ -2,7 +2,7 @@
 use super::{
     SERVER, WEB_VERSION,
     jid::Jid,
-    keys::Device,
+    keys::{Device, rng},
     node::Node,
     noise::{raw, signed_by},
     proto::{
@@ -21,7 +21,6 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use prost::Message;
-use rand::{TryRngCore, rngs::OsRng};
 use sha2::Sha256;
 
 // What a signature is about, so that one kind cannot be used as another.
@@ -74,7 +73,6 @@ fn web_client() -> ClientPayload {
         release_channel: Some(ReleaseChannel::Release.into()),
         locale_language_iso6391: Some("en".into()),
         locale_country_iso31661_alpha2: Some("US".into()),
-        ..Default::default()
     };
     ClientPayload {
         user_agent: Some(user_agent),
@@ -147,7 +145,7 @@ pub fn finish(success: &Node, device: &mut Device) -> Result<Node> {
     ensure!(valid, "the account's signature on this device is wrong");
 
     let signed = [&DEVICE, account.details(), ours, account.account_signature_key()].concat();
-    let signature = device.identity.calculate_signature(&signed, &mut OsRng.unwrap_err());
+    let signature = device.identity.calculate_signature(&signed, &mut rng());
     account.device_signature = Some(signature.context("could not sign the pairing")?.into());
     let stored = account.encode_to_vec();
     // The server knows the account key and does not want it back.
@@ -163,38 +161,16 @@ pub fn finish(success: &Node, device: &mut Device) -> Result<Node> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::protocol::{node::Content, noise::fake::pair, socket};
-    use libsignal_protocol::KeyPair;
-    use rand::random;
+    use crate::protocol::{codec::tests::unhex, node::Content, noise::fake::pair, socket, socket::Wire};
+    use libsignal_protocol::{KeyPair, PrivateKey};
     use serde_json::Value;
     use std::time::Duration;
     use tokio::time::timeout;
 
-    fn device() -> Device {
-        let (identity, signed_prekey) = (pair(), pair());
-        let signature = identity.calculate_signature(&signed_prekey.public_key.serialize(), &mut OsRng.unwrap_err());
-        Device {
-            registration_id: random::<u32>() & 0x3FFF,
-            noise: pair(),
-            identity,
-            signed_prekey_id: 1,
-            signed_prekey,
-            signed_prekey_signature: signature.unwrap().into(),
-            adv_secret: random(),
-            me: None,
-            lid: None,
-            account: vec![],
-            routing: None,
-        }
-    }
-
     /// `tests/fixtures/pairing.json` was made with Baileys.
     fn fixture() -> (Value, Device) {
         let fixture: Value = serde_json::from_str(include_str!("../../tests/fixtures/pairing.json")).unwrap();
-        let keys = |name: &str| {
-            let public = [vec![5], unhex(&fixture[name]["public"])].concat();
-            KeyPair::from_public_and_private(&public, &unhex(&fixture[name]["private"])).unwrap()
-        };
+        let keys = |name: &str| KeyPair::try_from(PrivateKey::deserialize(&unhex(&fixture[name])).unwrap()).unwrap();
         let device = Device {
             registration_id: 12345,
             noise: keys("noise"),
@@ -202,14 +178,9 @@ pub(super) mod tests {
             signed_prekey: keys("signed_prekey"),
             signed_prekey_signature: unhex(&fixture["signature"]),
             adv_secret: unhex(&fixture["adv_secret"]).try_into().unwrap(),
-            ..device()
+            ..Device::generate().unwrap()
         };
         (fixture, device)
-    }
-
-    fn unhex(hex: &Value) -> Vec<u8> {
-        let digits = hex.as_str().unwrap().as_bytes().chunks(2);
-        digits.map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
     }
 
     fn success(identity: Vec<u8>) -> Node {
@@ -222,7 +193,7 @@ pub(super) mod tests {
     pub fn phone(secret: &[u8], identity: &KeyPair, signer: &KeyPair, account: &KeyPair) -> Node {
         let details = AdvDeviceIdentity { key_index: Some(3), ..Default::default() }.encode_to_vec();
         let signed = [&ACCOUNT, details.as_slice(), raw(&identity.public_key)].concat();
-        let signature = signer.calculate_signature(&signed, &mut OsRng.unwrap_err()).unwrap();
+        let signature = signer.calculate_signature(&signed, &mut rng()).unwrap();
         let details = AdvSignedDeviceIdentity {
             details: Some(details),
             account_signature_key: Some(raw(&account.public_key).into()),
@@ -235,11 +206,29 @@ pub(super) mod tests {
         success(AdvSignedDeviceIdentityHmac { details: Some(details), hmac, account_type: None }.encode_to_vec())
     }
 
+    /// What Baileys sent, but with our `WEB_VERSION`, which has to be raised now and then.
+    fn recorded(payload: &Value) -> Vec<u8> {
+        let bytes = unhex(payload);
+        let mut payload = ClientPayload::decode(bytes.as_slice()).unwrap();
+        assert_eq!(payload.encode_to_vec(), bytes, "whatsapp.proto lacks a field");
+        let version = payload.user_agent.as_mut().unwrap().app_version.as_mut().unwrap();
+        let hash = |version: &user_agent::AppVersion| {
+            Md5::digest(format!("{}.{}.{}", version.primary(), version.secondary(), version.tertiary())).to_vec()
+        };
+        let theirs = hash(version);
+        let [primary, secondary, tertiary] = WEB_VERSION.map(Some);
+        *version = user_agent::AppVersion { primary, secondary, tertiary };
+        if let Some(pairing) = &mut payload.device_pairing_data {
+            assert_eq!(pairing.build_hash.replace(hash(version)), Some(theirs));
+        }
+        payload.encode_to_vec()
+    }
+
     #[test]
     fn introduces_itself_like_baileys() {
         let (fixture, device) = fixture();
-        assert_eq!(registration(&device), unhex(&fixture["registration"]));
-        assert_eq!(login(&"911234567890:5@s.whatsapp.net".parse().unwrap()), unhex(&fixture["login"]));
+        assert_eq!(registration(&device), recorded(&fixture["registration"]));
+        assert_eq!(login(&"911234567890:5@s.whatsapp.net".parse().unwrap()), recorded(&fixture["login"]));
         assert_eq!(qr_text(b"2@ref+/=", &device), fixture["qr"]);
     }
 
@@ -254,7 +243,7 @@ pub(super) mod tests {
 
     #[test]
     fn links_to_the_phone_that_scanned_the_code() {
-        let (mut device, account) = (device(), pair());
+        let (mut device, account) = (Device::generate().unwrap(), pair());
         let reply = finish(&phone(&device.adv_secret, &device.identity, &account, &account), &mut device).unwrap();
         assert_eq!(device.me, Some(Jid::new("911234567890", "s.whatsapp.net", 5)));
         assert_eq!(device.lid, Some(Jid::new("99", "lid", 5)));
@@ -274,7 +263,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_false_pairing_changes_nothing() {
-        let (mut device, account, other) = (device(), pair(), pair());
+        let (mut device, account, other) = (Device::generate().unwrap(), pair(), pair());
         let secret = device.adv_secret;
         let cases = [
             (phone(&[0; 32], &device.identity, &account, &account), "not confirmed"),
@@ -304,10 +293,10 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore = "needs the internet"]
     async fn live_server_offers_qr_codes() {
-        let device = device();
-        let (mut sender, mut receiver) = socket::connect(&device.noise, &registration(&device), None).await.unwrap();
+        let device = Device::generate().unwrap();
+        let mut socket = socket::connect(&device.noise, &registration(&device), None).await.unwrap();
         let offer = loop {
-            let node = timeout(Duration::from_secs(10), receiver.recv()).await.unwrap().unwrap().expect("closed");
+            let node = timeout(Duration::from_secs(10), socket.recv()).await.unwrap().unwrap().expect("closed");
             println!("received {}", outline(&node));
             if node.tag == "failure" || node.tag == "stream:error" {
                 panic!("refused: {:?}", node.attrs);
@@ -318,7 +307,7 @@ pub(super) mod tests {
         };
         println!("offer type={:?} xmlns={:?} from={:?}", offer.get("type"), offer.get("xmlns"), offer.get("from"));
         let reply = Node::new("iq").attr("to", SERVER).attr("type", "result").attr("id", offer.need("id").unwrap());
-        sender.send(&reply).await.unwrap();
+        socket.send(&reply).await.unwrap();
 
         let refs: Vec<_> = offer.child("pair-device").unwrap().all("ref").collect();
         assert!(!refs.is_empty());
@@ -331,10 +320,10 @@ pub(super) mod tests {
         }
         // An answer to a ping shows that the server can read what we send, and took our reply well.
         let ping = Node::new("iq").attr("id", 1).attr("to", "@s.whatsapp.net").attr("type", "get").attr("xmlns", "w:p");
-        sender.send(&ping.nodes([Node::new("ping")])).await.unwrap();
-        let pong = timeout(Duration::from_secs(10), receiver.recv()).await.unwrap().unwrap().expect("closed");
+        socket.send(&ping.nodes([Node::new("ping")])).await.unwrap();
+        let pong = timeout(Duration::from_secs(10), socket.recv()).await.unwrap().unwrap().expect("closed");
         println!("received {}", outline(&pong));
         assert_eq!((pong.get("id"), pong.get("type")), (Some("1"), Some("result")));
-        sender.close().await;
+        socket.close().await;
     }
 }

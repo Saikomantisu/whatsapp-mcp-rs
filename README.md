@@ -65,6 +65,7 @@ Then ask for something, for example:
 - A phone number with `+` and the country code. This also works for people you have never written to.
 - A phone number without `+`, if it is the full number of someone you already have a chat with.
 - A jid, which is WhatsApp's internal address. `find_contact` returns it.
+- `Me`, for your own chat, or the exact name of a contact that version 1 of this program saved in the same folder.
 
 A name that starts with `~` was chosen by that person and does not prove who they are. If you ask Claude to write to such a name, the tool returns the matching people, and Claude has to ask you which one you mean.
 
@@ -72,6 +73,8 @@ A name that starts with `~` was chosen by that person and does not prove who the
 
 - **Groups.** Group messages are not stored, and you cannot send to a group.
 - **Media.** A photo or file shows up as a label such as `[image]`. You cannot open or send one.
+- **Messages that only the phone gets.** A view-once photo, for example, shows up as `[unsupported message]`. Open it on the phone.
+- **Disappearing messages.** What Claude sends disappears from the phones like the rest of the chat, but this program keeps its own copy of every message.
 - **Old messages.** Only messages that arrive after you link are stored.
 - **Your saved names.** The names in your phone's contacts are not synced, so people appear under their `~` name.
 - **Read status from the phone.** A chat stays unread here until you answer it, even if you read it on the phone.
@@ -90,10 +93,12 @@ Read `~/.whatsapp-mcp/daemon.log` first. It is emptied each time the background 
 | Message | What to do |
 | --- | --- |
 | `WhatsApp is not linked yet` | Run `whatsapp-mcp login` and scan the QR code. |
+| `WhatsApp banned this account until ... (402)` | Open WhatsApp on the phone. It says why. The program logs in again when the ban ends. |
+| `WhatsApp banned this account (406)` | Open WhatsApp on the phone. It says why. |
 | `WhatsApp refuses this account (403)` | Open WhatsApp on the phone. It says why. |
 | `WhatsApp no longer accepts this version (405)` | Raise `WEB_VERSION` in `src/protocol/mod.rs` to the current WhatsApp Web version and build again. |
 | `another program took over this linked device (440)` | Stop any other program that uses a copy of `~/.whatsapp-mcp`. |
-| `WhatsApp daemon did not start`, and the log says `path must be shorter than SUN_LEN` | Set `WHATSAPP_MCP_DIR` to a shorter path. macOS allows about 100 characters. |
+| `WhatsApp daemon did not start`, and the log says `path must be shorter than SUN_LEN` | Set `WHATSAPP_MCP_DIR` to a shorter path. macOS allows 90 characters. |
 
 To unlink, remove the device on the phone under Linked devices. Then stop the background process and delete the stored messages and keys:
 

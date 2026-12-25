@@ -101,7 +101,6 @@
     {"name":"compressedOtherFlags","hex":"03789cfbc126ccf19bc56ec36a21c15fffd9260a9984554c60fec1f88329fb07e30f16419eef0c2c30e11f8c3fd864035d5982ff301b7330020088c314ed","decoded":{"tag":"message","attrs":{"id":"3EB0AB12","to":"911234567890@s.whatsapp.net"},"content":[{"tag":"participants","content":[{"tag":"to","attrs":{"jid":"911234567890:4@s.whatsapp.net"},"content":[{"tag":"enc","attrs":{"v":"2","type":"pkmsg"},"content":{"bytes":"330801"}}]}]}]}},
     {"name":"fb","hex":"00f803fc0178fc0178f6ff0212340102fc046d736772","decoded":{"tag":"x","attrs":{"x":"1234:258@msgr"}}},
     {"name":"interop","hex":"00f803fc0178fc0178f5ff02123400050009fc07696e7465726f70","decoded":{"tag":"x","attrs":{"x":"9-1234:5@interop"}}},
-    {"name":"hostedDevice","hex":"00f803fc0178fc0178f78009ff0112","decoded":{"tag":"x","attrs":{"x":"12:9@hosted"}}},
     {"name":"emptyAttr","hex":"00f803fc0178fc017800","decoded":{"tag":"x","attrs":{"x":""}}},
     {"name":"list16","hex":"00f90001fc0178","decoded":{"tag":"x"}},
     {"name":"trailing","hex":"00f801fc0178010203","decoded":{"tag":"x"}},

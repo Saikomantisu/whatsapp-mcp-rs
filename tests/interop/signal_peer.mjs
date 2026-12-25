@@ -33,7 +33,6 @@ const commands = {
 		return {
 			registration: registrationId,
 			identity: withoutType(identityKeyPair.public),
-			signedId: signed.keyId,
 			signed: withoutType(signed.keyPair.public),
 			signature: text(signed.signature),
 			oneTime: withoutType(key.keyPair.public)
