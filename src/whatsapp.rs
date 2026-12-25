@@ -265,8 +265,9 @@ impl WhatsApp {
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let sent =
             Incoming { chat: &jid, sender: &jid, from_me: true, id: &id, ts, push_name: None, message: &message };
-        let stored = self.store().message(&sent);
-        if let Err(error) = stored {
+        let store = self.store();
+        // Our clock may be behind that of the server, so the time of the message does not say what was read.
+        if let Err(error) = store.message(&sent).and_then(|()| store.mark_read(&jid)) {
             // It did go out: reporting a failure would make the model send it twice.
             eprintln!("could not store a sent message: {error:#}");
         }
@@ -422,6 +423,15 @@ pub mod tests {
 
         arrive(&wa.store(), "Z", (BOSS, BOSS), 1, &text("x"));
         assert!(refusal(wa.send("Priya", "yes", Some("Z"))).await.contains("No message with id Z in that chat."));
+    }
+
+    #[tokio::test]
+    async fn answering_marks_the_chat_as_read_even_if_our_clock_is_slow() {
+        let (_dir, wa, ..) = app(seeded(), ONLINE);
+        arrive(&wa.store(), "B", (PN, PN), 4_000_000_000, &text("from the future"));
+        assert_eq!(wa.store().chats(None, true, 9).unwrap()[0].unread, 2);
+        wa.send("Priya", "ok", None).await.unwrap();
+        assert!(wa.store().chats(None, true, 9).unwrap().is_empty());
     }
 
     #[tokio::test]

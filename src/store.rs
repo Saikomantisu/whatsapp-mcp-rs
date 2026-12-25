@@ -267,8 +267,14 @@ impl Store {
             } else {
                 self.insert(&chat, &sender, incoming)?
             };
-            // Answering from any device means the chat was read.
-            if changed && incoming.from_me { self.mark_read(&chat) } else { Ok(()) }
+            // Answering from any device means that the chat was read up to then. The answer can arrive late.
+            if changed && incoming.from_me {
+                self.run(
+                    "UPDATE chats SET unread = MIN(unread, (SELECT COUNT(*) FROM messages WHERE chat = ?1 AND NOT from_me AND ts > ?2)) WHERE jid = ?1",
+                    params![chat, i64::try_from(incoming.ts).unwrap_or(0)],
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -884,6 +890,22 @@ pub mod tests {
         let media: Vec<_> = got.iter().map(|m| m.media.as_deref()).collect();
         assert_eq!(media, [None, Some("audio"), Some("document"), None, None, Some("image"), None]);
         assert_eq!(store.count_messages().unwrap(), 8);
+    }
+
+    #[test]
+    fn an_answer_that_arrives_late_leaves_newer_messages_unread() {
+        let store = seeded(); // one message at 1000
+        for (id, ts) in [("B", 1001), ("C", 1003), ("D", 1004)] {
+            arrive(&store, id, (PN, PN), ts, &text(id));
+        }
+        arrive(&store, "late", (PN, "me"), 1002, &text("answer to B"));
+        assert_eq!(unread(&store, PN), 2);
+        arrive(&store, "later", (PN, "me"), 999, &text("even older"));
+        assert_eq!(unread(&store, PN), 2);
+        arrive(&store, "R", (PN, "me"), 1003, &reaction("C", "👍"));
+        assert_eq!(unread(&store, PN), 1);
+        arrive(&store, "E", (PN, "me"), 1005, &text("answer to D"));
+        assert_eq!(unread(&store, PN), 0);
     }
 
     #[test]
